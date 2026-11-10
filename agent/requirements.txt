@@ -5,3 +5,4 @@ langgraph>=0.2
 python-dotenv>=1.0
 pinecone>=5.0
 langsmith>=0.11
+boto3>=1.40
