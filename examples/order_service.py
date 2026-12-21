@@ -28,7 +28,11 @@ def find_orders(customer_email):
 
 
 def read_invoice(filename):
-    with open(os.path.join(INVOICE_DIR, filename)) as f:
+    base = os.path.realpath(INVOICE_DIR)
+    path = os.path.realpath(os.path.join(base, filename))
+    if os.path.commonpath([base, path]) != base:
+        raise ValueError("invalid invoice filename")
+    with open(path) as f:
         return f.read()
 
 
