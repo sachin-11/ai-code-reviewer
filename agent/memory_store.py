@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 
@@ -22,7 +23,102 @@ def _empty_memory() -> dict:
     return {"dismissed_fingerprints": {}, "author_notes": {}}
 
 
+# --- AgentCore Memory backend -------------------------------------------------
+# When AGENTCORE_MEMORY_ID is set, dismissals live in AWS Bedrock AgentCore
+# Memory as an append-only event log (one event per dismissal, actor = repo)
+# instead of a memory.json file on the ai-review-memory git branch. Appending
+# an event is atomic, so two concurrent reviews can't clobber each other the
+# way read-modify-write of one JSON file can. load_memory() folds the events
+# back into the same dict shape the rest of the code already uses.
+
+AGENTCORE_SESSION_ID = "dismissals"
+
+
+def _agentcore_memory_id() -> str | None:
+    return os.environ.get("AGENTCORE_MEMORY_ID") or None
+
+
+def _agentcore_client():
+    import boto3
+
+    return boto3.client(
+        "bedrock-agentcore", region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+    )
+
+
+def _agentcore_actor_id() -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "-", os.environ["REPO_FULL_NAME"])
+
+
+def _agentcore_append_dismissal(record: dict) -> bool:
+    try:
+        _agentcore_client().create_event(
+            memoryId=_agentcore_memory_id(),
+            actorId=_agentcore_actor_id(),
+            sessionId=AGENTCORE_SESSION_ID,
+            eventTimestamp=datetime.now(timezone.utc),
+            payload=[{"json": {"content": {"type": "dismissal", **record}}}],
+        )
+        return True
+    except Exception as exc:
+        logger.error("Failed to write dismissal to AgentCore Memory: %s", exc)
+        return False
+
+
+def _agentcore_load_memory() -> dict:
+    memory = _empty_memory()
+    try:
+        client = _agentcore_client()
+        kwargs = {
+            "memoryId": _agentcore_memory_id(),
+            "actorId": _agentcore_actor_id(),
+            "sessionId": AGENTCORE_SESSION_ID,
+            "includePayloads": True,
+            "maxResults": 100,
+        }
+        events = []
+        while True:
+            resp = client.list_events(**kwargs)
+            events.extend(resp.get("events", []))
+            if not resp.get("nextToken"):
+                break
+            kwargs["nextToken"] = resp["nextToken"]
+    except Exception as exc:
+        logger.error("Failed to load memory from AgentCore: %s", exc)
+        return memory
+
+    events.sort(key=lambda e: e["eventTimestamp"])
+    for event in events:
+        for part in event.get("payload", []):
+            content = (part.get("json") or {}).get("content") or {}
+            fp = content.get("fingerprint")
+            if content.get("type") != "dismissal" or not fp or fp in memory["dismissed_fingerprints"]:
+                continue
+            _apply_dismissal(
+                memory, fp, content["file"], content["category"], content["title"],
+                content["dismissed_by"], content["dismissed_at"],
+            )
+    return memory
+
+
+def _apply_dismissal(
+    memory: dict, fp: str, file: str, category: str, title: str, dismissed_by: str, now: str
+) -> None:
+    memory["dismissed_fingerprints"][fp] = {
+        "file": file,
+        "category": category,
+        "title": title,
+        "dismissed_by": dismissed_by,
+        "dismissed_at": now,
+    }
+    notes = memory["author_notes"].setdefault(dismissed_by, {"dismiss_counts": {}, "last_updated": None})
+    notes["dismiss_counts"][category] = notes["dismiss_counts"].get(category, 0) + 1
+    notes["last_updated"] = now
+
+
 def load_memory() -> dict:
+    if _agentcore_memory_id():
+        return _agentcore_load_memory()
     try:
         repo = github_client.get_repo()
         content_file = repo.get_contents(MEMORY_PATH, ref=MEMORY_BRANCH)
@@ -53,6 +149,9 @@ def _ensure_memory_branch(repo) -> None:
 
 
 def save_memory(memory: dict) -> bool:
+    if _agentcore_memory_id():
+        # Dismissals are already persisted as events by record_dismissal().
+        return True
     try:
         repo = github_client.get_repo()
         _ensure_memory_branch(repo)
@@ -78,17 +177,15 @@ def save_memory(memory: dict) -> bool:
 def record_dismissal(memory: dict, fp: str, file: str, category: str, title: str, dismissed_by: str) -> None:
     now = datetime.now(timezone.utc).isoformat()
 
-    memory["dismissed_fingerprints"][fp] = {
-        "file": file,
-        "category": category,
-        "title": title,
-        "dismissed_by": dismissed_by,
-        "dismissed_at": now,
-    }
+    _apply_dismissal(memory, fp, file, category, title, dismissed_by, now)
 
-    notes = memory["author_notes"].setdefault(dismissed_by, {"dismiss_counts": {}, "last_updated": None})
-    notes["dismiss_counts"][category] = notes["dismiss_counts"].get(category, 0) + 1
-    notes["last_updated"] = now
+    if _agentcore_memory_id():
+        _agentcore_append_dismissal(
+            {
+                "fingerprint": fp, "file": file, "category": category, "title": title,
+                "dismissed_by": dismissed_by, "dismissed_at": now,
+            }
+        )
 
     if pinecone_store.is_enabled():
         pinecone_store.update_outcome(fp, "dismissed")

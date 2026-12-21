@@ -4,8 +4,7 @@ import os
 
 from agent import github_client, pinecone_store
 from agent.fingerprint import fingerprint as compute_fingerprint
-from agent.llm_client import get_openai_client, resolve_model
-from agent.llm_cost import cost_from_response
+from agent.llm_client import complete, resolve_model
 from agent.schemas import AgentState, Issue, Severity
 
 logger = logging.getLogger(__name__)
@@ -52,16 +51,8 @@ def _generate_summary(issues: list[Issue], verified_count: int) -> tuple[str, fl
     )
 
     try:
-        client = get_openai_client()
-        response = client.chat.completions.create(
-            model=MODEL,
-            temperature=TEMPERATURE,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        )
-        return response.choices[0].message.content.strip(), cost_from_response(MODEL, response)
+        text, cost = complete(MODEL, SYSTEM_PROMPT, user_prompt, TEMPERATURE)
+        return text.strip(), cost
     except Exception as exc:
         logger.error("summary generation failed: %s", exc)
         return _fallback_summary(issues, verified_count), 0.0

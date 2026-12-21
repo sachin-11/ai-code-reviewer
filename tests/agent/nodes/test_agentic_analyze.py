@@ -150,3 +150,76 @@ def test_llm_failure_returns_empty_without_crashing():
 
     assert new_state.issues == []
     assert new_state.patches == []
+
+
+def test_claude_path_runs_tool_loop_and_returns_tool_results_in_one_user_message(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    # MODEL is resolved at import time, when the test session pins the OpenAI path.
+    monkeypatch.setattr("agent.nodes.agentic_analyze.MODEL", "claude-opus-5-5")
+    usage = SimpleNamespace(
+        input_tokens=100, output_tokens=50, cache_creation_input_tokens=0, cache_read_input_tokens=0
+    )
+    tool_turn = SimpleNamespace(
+        stop_reason="tool_use",
+        stop_details=None,
+        model="claude-opus-5-5",
+        usage=usage,
+        content=[
+            SimpleNamespace(type="thinking", thinking=""),
+            SimpleNamespace(type="tool_use", id="toolu_1", name="read_file", input={"path": "a.py"}),
+            SimpleNamespace(type="tool_use", id="toolu_2", name="read_file", input={"path": "b.py"}),
+        ],
+    )
+    final_payload = {
+        "issues": [
+            {
+                "file": "a.py", "line_start": 1, "line_end": 1, "severity": "high",
+                "category": "bug", "title": "Null deref", "description": "d",
+                "suggestion": "s", "confidence": 0.9, "fixable": False,
+            }
+        ],
+        "fixed_issue_indexes": [],
+    }
+    final_turn = SimpleNamespace(
+        stop_reason="end_turn",
+        stop_details=None,
+        model="claude-opus-5-5",
+        usage=usage,
+        content=[SimpleNamespace(type="text", text="```json\n" + json.dumps(final_payload) + "\n```")],
+    )
+
+    sent_messages = []
+
+    def fake_create(**kwargs):
+        sent_messages.append(list(kwargs["messages"]))
+        return tool_turn if len(sent_messages) == 1 else final_turn
+
+    client = MagicMock()
+    client.beta.messages.create.side_effect = fake_create
+
+    with mock_patch(
+        "agent.nodes.agentic_analyze._load_memory_and_scan_dismissals",
+        return_value={"dismissed_fingerprints": {}, "author_notes": {}},
+    ), mock_patch("agent.nodes.agentic_analyze.get_anthropic_client", return_value=client), mock_patch(
+        "agent.nodes.agentic_analyze.build_tool_dispatch",
+        return_value={"read_file": lambda path: {"content": f"contents of {path}"}},
+    ):
+        state = AgentState(diff="d", workspace=".", pr_number=1)
+        new_state = agentic_analyze_node(state)
+
+    assert [i.title for i in new_state.issues] == ["Null deref"]
+    assert new_state.iteration_count == 2
+
+    first_call = client.beta.messages.create.call_args_list[0].kwargs
+    assert first_call["tools"][0].keys() == {"name", "description", "input_schema"}
+    assert "temperature" not in first_call
+    assert first_call["system"]
+
+    second_messages = sent_messages[1]
+    assert second_messages[1] == {"role": "assistant", "content": tool_turn.content}
+    tool_results = second_messages[2]
+    assert tool_results["role"] == "user"
+    assert [b["tool_use_id"] for b in tool_results["content"]] == ["toolu_1", "toolu_2"]
+    assert all(b["type"] == "tool_result" for b in tool_results["content"])

@@ -26,11 +26,12 @@ REQUIRED_ENV_VARS: list[str] = []
 
 
 def _check_env_vars() -> None:
+    from agent.llm_client import has_llm_credentials
+
     missing = [name for name in REQUIRED_ENV_VARS if not os.environ.get(name)]
-    # OPENAI_API_KEY isn't needed when routing through Ollama instead (see
-    # agent/llm_client.py) -- either one satisfies this check.
-    if not os.environ.get("OPENAI_API_KEY") and not os.environ.get("OLLAMA_BASE_URL"):
-        missing.append("OPENAI_API_KEY (or OLLAMA_BASE_URL)")
+    # Any one LLM backend satisfies this (see agent/llm_client.py's provider()).
+    if not has_llm_credentials():
+        missing.append("ANTHROPIC_API_KEY (or OPENAI_API_KEY / OLLAMA_BASE_URL)")
     # GITHUB_TOKEN isn't needed when a GitHub App is configured instead (see
     # agent/github_client.py's _using_github_app) -- either satisfies this.
     if not os.environ.get("GITHUB_TOKEN") and not (

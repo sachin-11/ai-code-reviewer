@@ -3,10 +3,7 @@ import json
 import logging
 from typing import Optional
 
-from openai import AsyncOpenAI
-
-from agent.llm_client import get_async_openai_client, resolve_model
-from agent.llm_cost import cost_from_response
+from agent.llm_client import complete, extract_json, resolve_model
 from agent.schemas import AgentState, Issue, Patch, Severity
 
 logger = logging.getLogger(__name__)
@@ -38,29 +35,21 @@ def _build_user_prompt(issue: Issue, file_content: str) -> str:
     )
 
 
-async def _generate_patch(
-    client: AsyncOpenAI, issue: Issue, file_content: str
-) -> tuple[Optional[Patch], float]:
+async def _generate_patch(issue: Issue, file_content: str) -> tuple[Optional[Patch], float]:
     user_prompt = _build_user_prompt(issue, file_content)
 
     try:
-        response = await client.chat.completions.create(
-            model=MODEL,
-            temperature=TEMPERATURE,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
+        # complete() is synchronous; run each patch request in a worker
+        # thread so the asyncio.gather below still issues them concurrently.
+        raw, cost = await asyncio.to_thread(
+            complete, MODEL, SYSTEM_PROMPT, user_prompt, TEMPERATURE, True
         )
-        raw = response.choices[0].message.content
-        cost = cost_from_response(MODEL, response)
     except Exception as exc:
         logger.error("patch generation failed for %s:%d: %s", issue.file, issue.line_start, exc)
         return None, 0.0
 
     try:
-        data = json.loads(raw)
+        data = extract_json(raw)
     except (json.JSONDecodeError, TypeError):
         logger.warning("invalid JSON returned for %s:%d", issue.file, issue.line_start)
         return None, cost
@@ -89,8 +78,6 @@ async def _generate_patch(
 
 
 async def _fix_async(state: AgentState) -> tuple[list[Patch], float]:
-    client = get_async_openai_client()
-
     candidates = [
         issue
         for issue in state.issues
@@ -102,7 +89,7 @@ async def _fix_async(state: AgentState) -> tuple[list[Patch], float]:
         file_content = state.file_contents.get(issue.file, "")
         if not file_content:
             continue
-        tasks.append(_generate_patch(client, issue, file_content))
+        tasks.append(_generate_patch(issue, file_content))
 
     if not tasks:
         return [], 0.0

@@ -1,9 +1,9 @@
-import json
-
-from agent.llm_client import get_openai_client
+from agent.llm_client import CLAUDE_MODELS, complete, extract_json, using_anthropic
 from agent.schemas import Issue
 
-JUDGE_MODEL = "gpt-4o"
+# Deliberately not resolve_model(): the judge must stay on a fixed, trusted
+# model (never a local Ollama one) so scores are comparable across runs.
+JUDGE_MODEL = CLAUDE_MODELS["gpt-4o"] if using_anthropic() else "gpt-4o"
 JUDGE_TEMPERATURE = 0.0
 
 OFFLINE_SYSTEM_PROMPT = (
@@ -47,17 +47,8 @@ def judge_offline_case(file_content: str, expected_issues: list[dict], actual_is
         f"## Actual issues reported by the AI reviewer\n{_format_actual_issues(actual_issues)}"
     )
 
-    client = get_openai_client()
-    response = client.chat.completions.create(
-        model=JUDGE_MODEL,
-        temperature=JUDGE_TEMPERATURE,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": OFFLINE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    return json.loads(response.choices[0].message.content)
+    raw, _ = complete(JUDGE_MODEL, OFFLINE_SYSTEM_PROMPT, user_prompt, JUDGE_TEMPERATURE, json_mode=True)
+    return extract_json(raw)
 
 
 def judge_online_sample(diff: str, actual_issues: list[Issue]) -> dict:
@@ -66,14 +57,5 @@ def judge_online_sample(diff: str, actual_issues: list[Issue]) -> dict:
 
     user_prompt = f"## Diff\n{diff[:6000]}\n\n## Issues reported\n{_format_actual_issues(actual_issues)}"
 
-    client = get_openai_client()
-    response = client.chat.completions.create(
-        model=JUDGE_MODEL,
-        temperature=JUDGE_TEMPERATURE,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": ONLINE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    return json.loads(response.choices[0].message.content)
+    raw, _ = complete(JUDGE_MODEL, ONLINE_SYSTEM_PROMPT, user_prompt, JUDGE_TEMPERATURE, json_mode=True)
+    return extract_json(raw)

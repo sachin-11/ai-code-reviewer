@@ -4,7 +4,15 @@ import os
 
 from agent import github_client, memory_store
 from agent.fingerprint import fingerprint as compute_fingerprint
-from agent.llm_client import get_openai_client, resolve_model
+from agent.llm_client import (
+    claude_request_kwargs,
+    claude_text,
+    extract_json,
+    get_anthropic_client,
+    get_openai_client,
+    resolve_model,
+    using_anthropic,
+)
 from agent.llm_cost import cost_from_response
 from agent.schemas import AgentState, Issue, Patch
 from agent.tools.agent_tools import TOOL_SCHEMAS, build_tool_dispatch
@@ -54,8 +62,10 @@ def _build_user_prompt(state: AgentState) -> str:
 
 def _parse_final_response(content: str) -> tuple[list[dict], list[int]]:
     try:
-        data = json.loads(content)
+        data = extract_json(content)
     except (json.JSONDecodeError, TypeError):
+        return [], []
+    if not isinstance(data, dict):
         return [], []
 
     issues = data.get("issues", [])
@@ -67,6 +77,72 @@ def _parse_final_response(content: str) -> tuple[list[dict], list[int]]:
         fixed_indexes = []
 
     return issues, fixed_indexes
+
+
+def _claude_tools() -> list[dict]:
+    """TOOL_SCHEMAS are in OpenAI's function-calling shape; Claude takes the
+    same JSON Schema under name/description/input_schema."""
+    return [
+        {
+            "name": t["function"]["name"],
+            "description": t["function"].get("description", ""),
+            "input_schema": t["function"]["parameters"],
+        }
+        for t in TOOL_SCHEMAS
+    ]
+
+
+def _openai_step(client, messages: list) -> tuple[list[tuple[str, str, dict]], str, float]:
+    """One OpenAI turn. Returns (tool_calls as (id, name, args), final_text, cost)
+    and appends the assistant turn to messages when it called tools."""
+    response = client.chat.completions.create(
+        model=MODEL,
+        temperature=TEMPERATURE,
+        messages=messages,
+        tools=TOOL_SCHEMAS,
+    )
+    cost = cost_from_response(MODEL, response)
+    message = response.choices[0].message
+    calls = []
+    for call in message.tool_calls or []:
+        try:
+            args = json.loads(call.function.arguments or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        calls.append((call.id, call.function.name, args))
+    if calls:
+        messages.append(message.model_dump(exclude_none=True))
+    return calls, message.content or "", cost
+
+
+def _claude_step(client, messages: list, tools: list[dict]) -> tuple[list[tuple[str, str, dict]], str, float]:
+    """One Claude turn; same contract as _openai_step."""
+    kwargs = claude_request_kwargs(MODEL)
+    create = client.beta.messages.create if "betas" in kwargs else client.messages.create
+    response = create(
+        system=SYSTEM_PROMPT,
+        messages=messages,
+        tools=tools,
+        # Caches the growing prefix (tools, system, prior turns) so each loop
+        # iteration only pays full price for what's new since the last one.
+        cache_control={"type": "ephemeral"},
+        **kwargs,
+    )
+    cost = cost_from_response(response.model, response)
+
+    if response.stop_reason == "refusal":
+        raise RuntimeError(f"Claude declined the request ({response.stop_details})")
+
+    calls = [
+        (block.id, block.name, block.input if isinstance(block.input, dict) else {})
+        for block in response.content
+        if block.type == "tool_use"
+    ]
+    if response.stop_reason == "tool_use" and calls:
+        # Pass the assistant content back unchanged (thinking blocks included).
+        messages.append({"role": "assistant", "content": response.content})
+        return calls, "", cost
+    return [], claude_text(response), cost
 
 
 def _load_memory_and_scan_dismissals(pr_number: int) -> dict:
@@ -88,15 +164,21 @@ def _load_memory_and_scan_dismissals(pr_number: int) -> dict:
 def agentic_analyze_node(state: AgentState) -> AgentState:
     memory = _load_memory_and_scan_dismissals(state.pr_number)
 
-    client = get_openai_client()
+    claude = using_anthropic()
+    client = get_anthropic_client() if claude else get_openai_client()
+    claude_tools = _claude_tools() if claude else []
     dispatch = build_tool_dispatch(
         state.workspace, state.pr_number, memory["author_notes"], state.repo_full_name
     )
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": _build_user_prompt(state)},
-    ]
+    if claude:
+        # Claude takes the system prompt as a separate parameter.
+        messages = [{"role": "user", "content": _build_user_prompt(state)}]
+    else:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(state)},
+        ]
 
     staged_fixes: dict[str, dict] = {}
     issues_raw: list[dict] = []
@@ -117,12 +199,10 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
 
         iteration_count += 1
         try:
-            response = client.chat.completions.create(
-                model=MODEL,
-                temperature=TEMPERATURE,
-                messages=messages,
-                tools=TOOL_SCHEMAS,
-            )
+            if claude:
+                tool_calls, final_text, step_cost = _claude_step(client, messages, claude_tools)
+            else:
+                tool_calls, final_text, step_cost = _openai_step(client, messages)
         except Exception as exc:
             logger.error("LLM call failed: %s", exc)
             return state.model_copy(
@@ -134,23 +214,14 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
                 }
             )
 
-        cost_usd += cost_from_response(MODEL, response)
-        message = response.choices[0].message
-        tool_calls = message.tool_calls or []
+        cost_usd += step_cost
 
         if not tool_calls:
-            issues_raw, fixed_indexes = _parse_final_response(message.content or "")
+            issues_raw, fixed_indexes = _parse_final_response(final_text)
             break
 
-        messages.append(message.model_dump(exclude_none=True))
-
-        for call in tool_calls:
-            name = call.function.name
-            try:
-                args = json.loads(call.function.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {}
-
+        tool_results = []
+        for call_id, name, args in tool_calls:
             logger.info("tool call: %s(%s)", name, args)
 
             fn = dispatch.get(name)
@@ -165,13 +236,22 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             if name == "apply_fix" and isinstance(result, dict) and result.get("staged"):
                 staged_fixes[result["file"]] = result
 
+            tool_results.append((call_id, json.dumps(result)[:4000]))
+
+        if claude:
+            # All results for one assistant turn go back in a single user message.
             messages.append(
                 {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": json.dumps(result)[:4000],
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": call_id, "content": content}
+                        for call_id, content in tool_results
+                    ],
                 }
             )
+        else:
+            for call_id, content in tool_results:
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
     else:
         hit_max_iterations = True
         logger.warning("hit max iterations (%d) without a final answer", MAX_ITERATIONS)
