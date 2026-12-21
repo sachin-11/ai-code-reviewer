@@ -80,6 +80,8 @@ def test_raise_fix_pr_configures_git_identity_before_committing(tmp_path):
 
     body = mock_repo.create_pull.call_args.kwargs["body"]
     assert FIX_PR_MARKER in body
+    # Nothing ran on this patch, and the PR says so instead of implying it was checked.
+    assert "- `a.py`: t (checked by: no linter or tests were available)" in body
     assert "draft" not in mock_repo.create_pull.call_args.kwargs
 
 
