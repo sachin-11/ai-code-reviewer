@@ -16,6 +16,8 @@ def find_user_by_name(name):
 
 
 def average_age(users):
+    if not users:
+        return 0
     total = 0
     for user in users:
         total += user["age"]
