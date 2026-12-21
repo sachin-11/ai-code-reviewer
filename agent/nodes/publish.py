@@ -101,9 +101,12 @@ def publish_node(state: AgentState) -> AgentState:
     fix_pr_url = None
     if verified_patches:
         logger.info("opening fix PR for verified patches")
+        # Target the reviewed PR's own branch: the fix PR then shows only the
+        # fixes, and merging it updates that PR, rather than landing the
+        # whole unmerged PR on the base branch along with the fixes.
         fix_pr_url = github_client.raise_fix_pr(
             verified_patches,
-            state.base_branch,
+            state.head_branch,
             state.pr_number,
             state.workspace,
         )

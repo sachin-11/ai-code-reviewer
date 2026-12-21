@@ -145,6 +145,48 @@ def _claude_step(client, messages: list, tools: list[dict]) -> tuple[list[tuple[
     return [], claude_text(response), cost
 
 
+# How far (in lines) a staged fix may sit from an issue's reported lines and
+# still count as fixing it: models often report the line of the call while
+# the fix's snippet starts a line or two earlier.
+FIX_MATCH_LINE_TOLERANCE = 3
+
+
+def _match_staged_fix(issue: Issue, staged_fixes: list[dict], used: set[int]) -> int | None:
+    """Index of the staged fix that addresses this issue, or None.
+
+    A file can carry several staged fixes (one per issue), so matching by
+    file alone attaches the wrong fix -- and the same one to every issue in
+    that file. Pick, among this file's unused fixes, the one whose snippet
+    overlaps the issue's lines (or sits closest to them, within tolerance).
+    If the file has exactly one unused fix and no line info to go on, use it.
+    """
+    candidates = [
+        i for i, fix in enumerate(staged_fixes) if fix.get("file") == issue.file and i not in used
+    ]
+    if not candidates:
+        return None
+
+    def distance(i: int) -> int | None:
+        fix = staged_fixes[i]
+        start, end = fix.get("line_start"), fix.get("line_end")
+        if start is None or end is None:
+            return None
+        if end < issue.line_start:
+            return issue.line_start - end
+        if start > issue.line_end:
+            return start - issue.line_end
+        return 0  # overlaps
+
+    located = [(distance(i), i) for i in candidates if distance(i) is not None]
+    if located:
+        best_distance, best = min(located)
+        if best_distance <= FIX_MATCH_LINE_TOLERANCE:
+            return best
+        return None
+
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _load_memory_and_scan_dismissals(pr_number: int) -> dict:
     memory = memory_store.load_memory()
 
@@ -180,7 +222,7 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             {"role": "user", "content": _build_user_prompt(state)},
         ]
 
-    staged_fixes: dict[str, dict] = {}
+    staged_fixes: list[dict] = []
     issues_raw: list[dict] = []
     fixed_indexes: list[int] = []
     cost_usd = 0.0
@@ -234,7 +276,7 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
                     result = {"error": str(exc)}
 
             if name == "apply_fix" and isinstance(result, dict) and result.get("staged"):
-                staged_fixes[result["file"]] = result
+                staged_fixes.append(result)
 
             tool_results.append((call_id, json.dumps(result)[:4000]))
 
@@ -264,13 +306,16 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             continue
 
     patches: list[Patch] = []
+    used_fixes: set[int] = set()
     for idx in fixed_indexes:
         if not isinstance(idx, int) or idx < 0 or idx >= len(all_issues):
             continue
         issue = all_issues[idx]
-        staged = staged_fixes.get(issue.file)
-        if not staged:
+        fix_index = _match_staged_fix(issue, staged_fixes, used_fixes)
+        if fix_index is None:
             continue
+        used_fixes.add(fix_index)
+        staged = staged_fixes[fix_index]
         patches.append(
             Patch(
                 issue=issue,

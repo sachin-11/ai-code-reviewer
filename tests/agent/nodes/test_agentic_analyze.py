@@ -223,3 +223,108 @@ def test_claude_path_runs_tool_loop_and_returns_tool_results_in_one_user_message
     assert tool_results["role"] == "user"
     assert [b["tool_use_id"] for b in tool_results["content"]] == ["toolu_1", "toolu_2"]
     assert all(b["type"] == "tool_result" for b in tool_results["content"])
+
+
+DEMO_FILE = (
+    "import subprocess\n"                                         # 1
+    "\n"                                                          # 2
+    "def get_user(cursor, user_id):\n"                            # 3
+    '    cursor.execute(f"SELECT * FROM users WHERE id={user_id}")\n'  # 4
+    "\n"                                                          # 5
+    "def avg(nums):\n"                                            # 6
+    "    total = 0\n"                                             # 7
+    "    for n in nums:\n"                                        # 8
+    "        total += n\n"                                        # 9
+    "    return total / len(nums)\n"                              # 10
+)
+
+
+def _issue(title, line, category="bug"):
+    return {
+        "file": "demo.py", "line_start": line, "line_end": line, "severity": "high",
+        "category": category, "title": title, "description": "d", "suggestion": "s",
+        "confidence": 0.9, "fixable": True,
+    }
+
+
+def test_two_fixes_in_one_file_each_reach_their_own_issue(tmp_path):
+    """Regression: staged fixes were keyed by file, so a second apply_fix on
+    the same file overwrote the first and every issue in that file got the
+    last fix (seen live: one guard applied four times, three fixes lost)."""
+    from agent.tools import agent_tools
+
+    (tmp_path / "demo.py").write_text(DEMO_FILE, encoding="utf-8")
+    ws = str(tmp_path)
+
+    sql_fix = {
+        "file": "demo.py",
+        "original": '    cursor.execute(f"SELECT * FROM users WHERE id={user_id}")',
+        "fixed": '    cursor.execute("SELECT * FROM users WHERE id=%s", (user_id,))',
+    }
+    # Starts at line 7, while the model reports the issue on line 10.
+    avg_fix = {
+        "file": "demo.py",
+        "original": "    total = 0\n    for n in nums:",
+        "fixed": "    if not nums:\n        return 0\n    total = 0\n    for n in nums:",
+    }
+
+    def tool_turn():
+        calls = []
+        for i, args in enumerate((sql_fix, avg_fix)):
+            tc = MagicMock()
+            tc.id = f"call_{i}"
+            tc.function.name = "apply_fix"
+            tc.function.arguments = json.dumps(args)
+            calls.append(tc)
+        msg = MagicMock()
+        msg.tool_calls = calls
+        msg.content = None
+        msg.model_dump = lambda exclude_none=True: {"role": "assistant", "tool_calls": []}
+        resp = MagicMock()
+        resp.choices = [MagicMock(message=msg)]
+        resp.usage.prompt_tokens = 100
+        resp.usage.completion_tokens = 50
+        return resp
+
+    # The final list reports the avg issue first, so a by-order match would be wrong too.
+    final = _final_response(
+        {
+            "issues": [_issue("ZeroDivisionError on empty list", 10), _issue("SQL injection", 4, "security")],
+            "fixed_issue_indexes": [0, 1],
+        }
+    )
+    responses = iter([tool_turn(), final])
+
+    with mock_patch(
+        "agent.nodes.agentic_analyze._load_memory_and_scan_dismissals",
+        return_value={"dismissed_fingerprints": {}, "author_notes": {}},
+    ), mock_patch("agent.nodes.agentic_analyze.get_openai_client") as mock_get_client, mock_patch(
+        "agent.nodes.agentic_analyze.build_tool_dispatch",
+        return_value={"apply_fix": lambda file, original, fixed: agent_tools.apply_fix(file, original, fixed, ws)},
+    ):
+        mock_get_client.return_value.chat.completions.create.side_effect = lambda *a, **k: next(responses)
+        new_state = agentic_analyze_node(AgentState(diff="d", workspace=ws, pr_number=1))
+
+    by_title = {p.issue.title: p for p in new_state.patches}
+    assert set(by_title) == {"SQL injection", "ZeroDivisionError on empty list"}
+    assert by_title["SQL injection"].original_snippet == sql_fix["original"]
+    assert by_title["ZeroDivisionError on empty list"].original_snippet == avg_fix["original"]
+
+
+def test_fix_far_from_the_issue_is_not_attached():
+    from agent.nodes.agentic_analyze import _match_staged_fix
+    from agent.schemas import Issue
+
+    issue = Issue(**_issue("Bug at the bottom", 200))
+    staged = [{"file": "demo.py", "line_start": 4, "line_end": 4}]
+    assert _match_staged_fix(issue, staged, set()) is None
+
+
+def test_each_staged_fix_is_used_at_most_once():
+    from agent.nodes.agentic_analyze import _match_staged_fix
+    from agent.schemas import Issue
+
+    issue = Issue(**_issue("Bug", 4))
+    staged = [{"file": "demo.py", "line_start": 4, "line_end": 4}]
+    assert _match_staged_fix(issue, staged, set()) == 0
+    assert _match_staged_fix(issue, staged, {0}) is None
