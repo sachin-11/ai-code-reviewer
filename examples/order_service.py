@@ -7,7 +7,9 @@ import sqlite3
 INVOICE_DIR = "/var/app/invoices"
 
 
-def add_item(item, cart=[]):
+def add_item(item, cart=None):
+    if cart is None:
+        cart = []
     cart.append(item)
     return cart
 
