@@ -7,7 +7,9 @@ import sqlite3
 INVOICE_DIR = "/var/app/invoices"
 
 
-def add_item(item, cart=[]):
+def add_item(item, cart=None):
+    if cart is None:
+        cart = []
     cart.append(item)
     return cart
 
@@ -23,12 +25,16 @@ def order_total(items, discount_percent):
 
 def find_orders(customer_email):
     conn = sqlite3.connect("shop.db")
-    query = "SELECT id, total FROM orders WHERE email = '%s'" % customer_email
-    return conn.execute(query).fetchall()
+    query = "SELECT id, total FROM orders WHERE email = ?"
+    return conn.execute(query, (customer_email,)).fetchall()
 
 
 def read_invoice(filename):
-    with open(os.path.join(INVOICE_DIR, filename)) as f:
+    base = os.path.realpath(INVOICE_DIR)
+    path = os.path.realpath(os.path.join(base, filename))
+    if os.path.commonpath([base, path]) != base:
+        raise ValueError("invalid invoice filename")
+    with open(path) as f:
         return f.read()
 
 
