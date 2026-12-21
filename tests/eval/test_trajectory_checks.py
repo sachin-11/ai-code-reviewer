@@ -1,3 +1,4 @@
+from agent.schemas import AgentState, Issue, Patch
 from eval.trajectory_checks import (
     changed_line_ranges,
     check_changed_code_seen,
@@ -10,7 +11,6 @@ from eval.trajectory_checks import (
     run_trajectory_checks,
     tool_sequence,
 )
-from agent.schemas import AgentState, Issue, Patch
 
 DIFF = (
     "diff --git a/app.py b/app.py\n"
@@ -82,6 +82,20 @@ def test_code_file_cut_from_diff_but_read_with_tool_passes():
         trajectory=[_step("read_file", path="./agent/llm_client.py")],
     )
     assert check_changed_code_seen(state).passed
+
+
+def test_file_whose_diff_was_cut_partway_needs_a_read():
+    # The first file alone was over the limit, so only its head was sent:
+    # its header is in the sent diff, but most of its hunks are not.
+    cut = AgentState(
+        changed_files=["big.py"],
+        diff_files_sent=["big.py"],
+        diff_files_omitted=["big.py (diff cut off partway)"],
+    )
+    assert check_changed_code_seen(cut).offenders == ["big.py"]
+
+    read = cut.model_copy(update={"trajectory": [_step("read_file", path="big.py")]})
+    assert check_changed_code_seen(read).passed
 
 
 def test_failed_read_does_not_count_as_seen():

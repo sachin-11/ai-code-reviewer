@@ -16,8 +16,9 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from agent.schemas import AgentState
 from agent.github_client import ALLOWED_EXTENSIONS
+from agent.nodes.agentic_analyze import TRUNCATED_SUFFIX
+from agent.schemas import AgentState
 
 # An issue may point a few lines outside a hunk (the function header above
 # a changed body, say) and still be about the change.
@@ -56,13 +57,19 @@ def changed_line_ranges(diff: str) -> dict[str, list[tuple[int, int]]]:
 
 def check_changed_code_seen(state: AgentState) -> CheckResult:
     """Every changed code file reached the model: in the diff it was sent,
-    or opened with read_file. A file in neither was never reviewed."""
+    or opened with read_file. A file in neither was never reviewed. A file
+    whose diff was cut partway counts only if it was read in full."""
     read = {
         str(step.get("args", {}).get("path", "")).removeprefix("./")
         for step in state.trajectory
         if step.get("tool") == "read_file" and not step.get("error")
     }
-    seen = set(state.diff_files_sent) | read
+    partial = {
+        entry.removesuffix(TRUNCATED_SUFFIX)
+        for entry in state.diff_files_omitted
+        if entry.endswith(TRUNCATED_SUFFIX)
+    }
+    seen = (set(state.diff_files_sent) - partial) | read
     unseen = [
         path for path in state.changed_files
         if path.endswith(ALLOWED_EXTENSIONS) and path not in seen

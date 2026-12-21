@@ -66,6 +66,9 @@ def _max_diff_chars() -> int:
         return DEFAULT_MAX_DIFF_CHARS
 
 
+# Marks an omitted-list entry for a file whose diff was sent only in part.
+TRUNCATED_SUFFIX = " (diff cut off partway)"
+
 _DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 
 
@@ -107,7 +110,7 @@ def _fit_diff(diff: str, limit: int) -> tuple[str, list[str]]:
         elif not kept:
             kept.append(chunk[:limit])
             used = limit
-            omitted.append(f"{path} (diff cut off partway)")
+            omitted.append(f"{path}{TRUNCATED_SUFFIX}")
         else:
             omitted.append(path)
     return "".join(kept), omitted

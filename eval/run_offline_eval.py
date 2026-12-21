@@ -6,13 +6,16 @@ from unittest.mock import patch
 
 from dotenv import load_dotenv
 
+# Before the agent imports: model names are resolved at import time from the
+# provider env vars, so loading .env afterwards would send OpenAI model names
+# to Claude (404 "model: gpt-4o").
+load_dotenv()
+
 from agent.nodes.agentic_analyze import agentic_analyze_node
 from agent.schemas import AgentState
 from eval.golden_dataset import GOLDEN_CASES
 from eval.judge import judge_offline_case
 from eval.trajectory_checks import run_trajectory_checks, tool_sequence
-
-load_dotenv()
 
 # Fraction of expected findings the agent must catch across the whole
 # dataset for the eval to pass. Tune as the dataset and agent evolve.
