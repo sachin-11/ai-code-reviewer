@@ -23,8 +23,8 @@ def order_total(items, discount_percent):
 
 def find_orders(customer_email):
     conn = sqlite3.connect("shop.db")
-    query = "SELECT id, total FROM orders WHERE email = '%s'" % customer_email
-    return conn.execute(query).fetchall()
+    query = "SELECT id, total FROM orders WHERE email = ?"
+    return conn.execute(query, (customer_email,)).fetchall()
 
 
 def read_invoice(filename):
