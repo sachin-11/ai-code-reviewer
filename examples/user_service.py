@@ -20,6 +20,8 @@ def average_age(users):
         return 0
     if not users:
         return 0
+    if not users:
+        return 0
     total = 0
     for user in users:
         total += user["age"]
