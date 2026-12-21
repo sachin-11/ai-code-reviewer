@@ -310,6 +310,32 @@ def test_two_fixes_in_one_file_each_reach_their_own_issue(tmp_path):
     assert by_title["SQL injection"].original_snippet == sql_fix["original"]
     assert by_title["ZeroDivisionError on empty list"].original_snippet == avg_fix["original"]
 
+    # The trajectory records both calls, and both fixes were claimed.
+    assert [(s["iteration"], s["tool"], s["error"]) for s in new_state.trajectory] == [
+        (1, "apply_fix", None),
+        (1, "apply_fix", None),
+    ]
+    assert new_state.trajectory[0]["args"] == sql_fix
+    assert new_state.unmatched_fix_count == 0
+
+
+def test_trajectory_records_diff_files_sent_and_omitted(monkeypatch):
+    monkeypatch.setenv("MAX_DIFF_CHARS", "1000")
+    code = "diff --git a/agent/core.py b/agent/core.py\n" + "+x = 1\n" * 50
+    yaml = "diff --git a/ci.yml b/ci.yml\n" + "+a: b\n" * 200
+    final = _final_response({"issues": [], "fixed_issue_indexes": []})
+
+    with mock_patch(
+        "agent.nodes.agentic_analyze._load_memory_and_scan_dismissals",
+        return_value={"dismissed_fingerprints": {}, "author_notes": {}},
+    ), mock_patch("agent.nodes.agentic_analyze.get_openai_client") as mock_get_client:
+        mock_get_client.return_value.chat.completions.create.return_value = final
+        new_state = agentic_analyze_node(AgentState(diff=yaml + code, pr_number=1))
+
+    assert new_state.diff_files_sent == ["agent/core.py"]
+    assert new_state.diff_files_omitted == ["ci.yml"]
+    assert new_state.trajectory == []
+
 
 def test_fix_far_from_the_issue_is_not_attached():
     from agent.nodes.agentic_analyze import _match_staged_fix

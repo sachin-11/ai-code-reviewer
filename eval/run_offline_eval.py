@@ -10,6 +10,7 @@ from agent.nodes.agentic_analyze import agentic_analyze_node
 from agent.schemas import AgentState
 from eval.golden_dataset import GOLDEN_CASES
 from eval.judge import judge_offline_case
+from eval.trajectory_checks import run_trajectory_checks, tool_sequence
 
 load_dotenv()
 
@@ -64,6 +65,9 @@ def run_case(case: dict) -> dict:
 
     verdict = judge_offline_case(case["content"], case["expected_issues"], result_state.issues)
 
+    checks = run_trajectory_checks(result_state)
+    failed_checks = [c for c in checks if not c.passed]
+
     expected_results = verdict.get("expected_results", [])
     actual_results = verdict.get("actual_results", [])
 
@@ -75,6 +79,11 @@ def run_case(case: dict) -> dict:
         "missed": sum(1 for r in expected_results if r.get("status") == "missed"),
         "valid_extra": sum(1 for r in actual_results if r.get("status") == "valid_extra"),
         "false_positives": sum(1 for r in actual_results if r.get("status") == "false_positive"),
+        "iterations": result_state.iteration_count,
+        "tool_calls": len(result_state.trajectory),
+        "tools": tool_sequence(result_state),
+        "trajectory_ok": not failed_checks,
+        "failed_checks": [f"{c.name}: {c.detail}" for c in failed_checks],
     }
 
 
@@ -90,17 +99,27 @@ def main() -> int:
     recall = total_caught / total_expected if total_expected else 1.0
     fp_rate = total_fp / total_reported if total_reported else 0.0
 
-    print(f"{'case':30s} {'found':>6s} {'caught/expected':>16s} {'false_pos':>10s}")
+    print(
+        f"{'case':30s} {'found':>6s} {'caught/expected':>16s} {'false_pos':>10s} "
+        f"{'iters':>6s} {'tools':>6s}  trajectory"
+    )
     for r in results:
         expected_total = r["caught"] + r["missed"]
         print(
             f"{r['name']:30s} {r['issues_found']:>6d} "
-            f"{r['caught']}/{expected_total:>13d} {r['false_positives']:>10d}"
+            f"{r['caught']}/{expected_total:>13d} {r['false_positives']:>10d} "
+            f"{r['iterations']:>6d} {r['tool_calls']:>6d}  "
+            f"{'ok' if r['trajectory_ok'] else 'FAIL'}  {r['tools']}"
         )
+        for failure in r["failed_checks"]:
+            print(f"{'':32s}- {failure}")
+
+    trajectory_pass = sum(1 for r in results if r["trajectory_ok"])
 
     print()
     print(f"Recall (expected issues caught): {recall:.1%}")
     print(f"False positive rate (of all reported): {fp_rate:.1%}")
+    print(f"Trajectory checks passed: {trajectory_pass}/{len(results)} case(s)")
     print(f"Total eval cost: ${total_cost:.4f}")
 
     if recall < PASS_THRESHOLD:

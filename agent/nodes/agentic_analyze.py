@@ -113,9 +113,9 @@ def _fit_diff(diff: str, limit: int) -> tuple[str, list[str]]:
     return "".join(kept), omitted
 
 
-def _build_user_prompt(state: AgentState) -> str:
+def _build_user_prompt(state: AgentState, fitted: tuple[str, list[str]] | None = None) -> str:
     files_list = "\n".join(f"- {f}" for f in state.changed_files) or "(none)"
-    diff_text, omitted = _fit_diff(state.diff, _max_diff_chars())
+    diff_text, omitted = fitted if fitted is not None else _fit_diff(state.diff, _max_diff_chars())
     if omitted:
         logger.warning("diff over the size limit; omitted %d file(s): %s", len(omitted), omitted)
     omitted_note = (
@@ -289,14 +289,22 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
         state.workspace, state.pr_number, memory["author_notes"], state.repo_full_name
     )
 
+    fitted = _fit_diff(state.diff, _max_diff_chars())
+    user_prompt = _build_user_prompt(state, fitted)
+    diff_files_sent = [path for path, _ in _split_diff_by_file(fitted[0])]
+    diff_files_omitted = fitted[1]
+
     if claude:
         # Claude takes the system prompt as a separate parameter.
-        messages = [{"role": "user", "content": _build_user_prompt(state)}]
+        messages = [{"role": "user", "content": user_prompt}]
     else:
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(state)},
+            {"role": "user", "content": user_prompt},
         ]
+
+    trajectory: list[dict] = []
+    trajectory_fields = {"diff_files_sent": diff_files_sent, "diff_files_omitted": diff_files_omitted}
 
     staged_fixes: list[dict] = []
     issues_raw: list[dict] = []
@@ -329,6 +337,8 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
                     "patches": [],
                     "cost_usd": state.cost_usd + cost_usd,
                     "iteration_count": iteration_count,
+                    "trajectory": trajectory,
+                    **trajectory_fields,
                 }
             )
 
@@ -353,6 +363,15 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
 
             if name == "apply_fix" and isinstance(result, dict) and result.get("staged"):
                 staged_fixes.append(result)
+
+            trajectory.append(
+                {
+                    "iteration": iteration_count,
+                    "tool": name,
+                    "args": args,
+                    "error": result.get("error") if isinstance(result, dict) else None,
+                }
+            )
 
             tool_results.append((call_id, json.dumps(result)[:4000]))
 
@@ -427,5 +446,8 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             "iteration_count": iteration_count,
             "hit_max_iterations": hit_max_iterations,
             "hit_cost_cap": hit_cost_cap,
+            "trajectory": trajectory,
+            **trajectory_fields,
+            "unmatched_fix_count": len(staged_fixes) - len(used_fixes),
         }
     )

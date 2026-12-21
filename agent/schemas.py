@@ -70,3 +70,11 @@ class AgentState(BaseModel):
     iteration_count: int = 0
     hit_max_iterations: bool = False
     hit_cost_cap: bool = False
+    # What the analyze agent did, not just what it concluded -- read by the
+    # trajectory eval (eval/trajectory_checks.py). One entry per tool call:
+    # {"iteration", "tool", "args", "error"}.
+    trajectory: list[dict] = Field(default_factory=list)
+    diff_files_sent: list[str] = Field(default_factory=list)
+    diff_files_omitted: list[str] = Field(default_factory=list)
+    # apply_fix calls that staged a change no reported issue claimed.
+    unmatched_fix_count: int = 0
