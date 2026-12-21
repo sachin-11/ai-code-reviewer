@@ -328,3 +328,51 @@ def test_each_staged_fix_is_used_at_most_once():
     staged = [{"file": "demo.py", "line_start": 4, "line_end": 4}]
     assert _match_staged_fix(issue, staged, set()) == 0
     assert _match_staged_fix(issue, staged, {0}) is None
+
+
+def _file_diff(path, body_chars):
+    return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{'x' * body_chars}\n"
+
+
+def test_fit_diff_sends_code_before_config_when_over_limit():
+    """Regression: the diff was cut at a fixed 8000 chars, and git orders
+    .github/ first, so a PR's code changes never reached the model."""
+    from agent.nodes.agentic_analyze import _fit_diff
+
+    diff = (
+        _file_diff(".github/workflows/a.yml", 5000)
+        + _file_diff(".github/workflows/b.yml", 5000)
+        + _file_diff("agent/core.py", 3000)
+    )
+    text, omitted = _fit_diff(diff, 9000)
+
+    assert "agent/core.py" in text and "x" * 3000 in text
+    assert len(text) <= 9000
+    assert omitted == [".github/workflows/b.yml"]
+
+
+def test_fit_diff_under_limit_is_unchanged():
+    from agent.nodes.agentic_analyze import _fit_diff
+
+    diff = _file_diff("a.py", 100)
+    assert _fit_diff(diff, 10_000) == (diff, [])
+
+
+def test_fit_diff_sends_head_of_a_single_oversized_file():
+    from agent.nodes.agentic_analyze import _fit_diff
+
+    text, omitted = _fit_diff(_file_diff("big.py", 50_000), 2000)
+    assert len(text) == 2000
+    assert omitted == ["big.py (diff cut off partway)"]
+
+
+def test_prompt_lists_omitted_files_for_read_file(monkeypatch):
+    from agent.nodes.agentic_analyze import _build_user_prompt
+
+    monkeypatch.setenv("MAX_DIFF_CHARS", "6000")
+    diff = _file_diff("agent/core.py", 3000) + _file_diff("docs/guide.yml", 5000)
+    prompt = _build_user_prompt(AgentState(diff=diff, changed_files=["agent/core.py"]))
+
+    assert "x" * 3000 in prompt
+    assert "## Diff truncated" in prompt
+    assert "- docs/guide.yml" in prompt

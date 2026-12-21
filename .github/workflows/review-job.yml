@@ -83,6 +83,8 @@ jobs:
           LANGCHAIN_API_KEY: ${{ secrets.LANGCHAIN_API_KEY }}
           LANGCHAIN_PROJECT: ${{ vars.LANGCHAIN_PROJECT || 'ai-code-reviewer' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MAX_COST_PER_REVIEW_USD: ${{ vars.MAX_COST_PER_REVIEW_USD || '1.00' }}
+          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '100000' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ inputs.pr_number }}
           PR_HEAD_SHA: ${{ inputs.head_sha }}

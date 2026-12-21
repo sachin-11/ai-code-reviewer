@@ -1,9 +1,11 @@
 import json
 import logging
 import os
+import re
 
 from agent import github_client, memory_store
 from agent.fingerprint import fingerprint as compute_fingerprint
+from agent.github_client import ALLOWED_EXTENSIONS
 from agent.llm_client import (
     claude_request_kwargs,
     claude_text,
@@ -50,10 +52,84 @@ SYSTEM_PROMPT = (
 )
 
 
+# Characters of diff sent in the first prompt. Was a hardcoded 8000, which
+# silently cut most PRs down to their first few files -- and since git orders
+# files alphabetically, .github/ config came first and the code changes were
+# never seen. Override with MAX_DIFF_CHARS.
+DEFAULT_MAX_DIFF_CHARS = 100_000
+
+
+def _max_diff_chars() -> int:
+    try:
+        return max(1000, int(os.environ.get("MAX_DIFF_CHARS", DEFAULT_MAX_DIFF_CHARS)))
+    except ValueError:
+        return DEFAULT_MAX_DIFF_CHARS
+
+
+_DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+def _split_diff_by_file(diff: str) -> list[tuple[str, str]]:
+    """[(path, chunk)] in diff order; text before the first header is dropped."""
+    chunks: list[tuple[str, list[str]]] = []
+    for line in diff.splitlines(keepends=True):
+        match = _DIFF_HEADER.match(line.rstrip("\r\n"))
+        if match:
+            chunks.append((match.group(2), [line]))
+        elif chunks:
+            chunks[-1][1].append(line)
+    return [(path, "".join(lines)) for path, lines in chunks]
+
+
+def _fit_diff(diff: str, limit: int) -> tuple[str, list[str]]:
+    """Fit the diff into `limit` characters, code files first.
+
+    Returns (diff_text, omitted_paths). Whole files are kept or dropped, so
+    the model never sees half a hunk; code files (the ones this reviewer
+    analyzes) go before config/docs so a limit cuts those first. If even the
+    first file doesn't fit on its own, its head is sent rather than nothing.
+    """
+    if len(diff) <= limit:
+        return diff, []
+
+    files = _split_diff_by_file(diff)
+    if not files:
+        return diff[:limit], []
+
+    ordered = sorted(files, key=lambda item: not item[0].endswith(ALLOWED_EXTENSIONS))
+    kept: list[str] = []
+    omitted: list[str] = []
+    used = 0
+    for path, chunk in ordered:
+        if used + len(chunk) <= limit:
+            kept.append(chunk)
+            used += len(chunk)
+        elif not kept:
+            kept.append(chunk[:limit])
+            used = limit
+            omitted.append(f"{path} (diff cut off partway)")
+        else:
+            omitted.append(path)
+    return "".join(kept), omitted
+
+
 def _build_user_prompt(state: AgentState) -> str:
     files_list = "\n".join(f"- {f}" for f in state.changed_files) or "(none)"
+    diff_text, omitted = _fit_diff(state.diff, _max_diff_chars())
+    if omitted:
+        logger.warning("diff over the size limit; omitted %d file(s): %s", len(omitted), omitted)
+    omitted_note = (
+        "## Diff truncated\n"
+        "The full diff was too large to include. These changed files are NOT "
+        "shown above; use read_file on any you need to review:\n"
+        + "\n".join(f"- {path}" for path in omitted)
+        + "\n\n"
+        if omitted
+        else ""
+    )
     return (
-        f"## Diff\n{state.diff[:8000]}\n\n"
+        f"## Diff\n{diff_text}\n\n"
+        f"{omitted_note}"
         f"## Changed files\n{files_list}\n\n"
         "Investigate this change using your tools, then report your findings "
         "in the required JSON format."
