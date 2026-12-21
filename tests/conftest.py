@@ -4,6 +4,12 @@ import psycopg
 import pytest
 
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
+# Pin the LLM backend to the (always-mocked) OpenAI path. Importing
+# service.main loads the developer's real .env, and load_dotenv() doesn't
+# override variables that are already set -- without this, an
+# ANTHROPIC_API_KEY or OLLAMA_BASE_URL there would route tests to a real API.
+# Tests of the Claude path set LLM_PROVIDER=anthropic themselves.
+os.environ["LLM_PROVIDER"] = "openai"
 os.environ.setdefault("GITHUB_TOKEN", "test-token")
 
 TEST_DATABASE_URL = os.environ.get(

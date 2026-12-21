@@ -27,3 +27,22 @@ def test_cost_from_response_missing_usage_returns_zero():
     resp = MagicMock()
     resp.usage = None
     assert cost_from_response("gpt-4o", resp) == 0.0
+
+
+def test_claude_opus_pricing():
+    assert compute_cost("claude-opus-5-5", 1_000_000, 1_000_000) == 24.00
+
+
+def test_cost_from_anthropic_response_counts_cache_tokens():
+    from types import SimpleNamespace
+
+    resp = SimpleNamespace(
+        usage=SimpleNamespace(
+            input_tokens=1000,
+            output_tokens=500,
+            cache_creation_input_tokens=2000,
+            cache_read_input_tokens=10_000,
+        )
+    )
+    expected = (1000 + 2000 * 1.25 + 10_000 * 0.10) / 1e6 * 4.00 + 500 / 1e6 * 20.00
+    assert abs(cost_from_response("claude-opus-5-5", resp) - expected) < 1e-12

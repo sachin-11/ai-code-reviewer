@@ -1,9 +1,7 @@
-import json
 import logging
 
 from agent import github_client, memory_store
-from agent.llm_client import get_openai_client, resolve_model
-from agent.llm_cost import cost_from_response
+from agent.llm_client import complete, extract_json, resolve_model
 
 logger = logging.getLogger(__name__)
 
@@ -42,18 +40,15 @@ def _build_user_prompt(finding: dict, reply_text: str, file_content: str) -> str
 
 def _classify_and_respond(finding: dict, reply_text: str, file_content: str) -> dict:
     try:
-        client = get_openai_client()
-        response = client.chat.completions.create(
-            model=MODEL,
-            temperature=TEMPERATURE,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": _build_user_prompt(finding, reply_text, file_content)},
-            ],
+        raw, cost = complete(
+            MODEL,
+            SYSTEM_PROMPT,
+            _build_user_prompt(finding, reply_text, file_content),
+            TEMPERATURE,
+            json_mode=True,
         )
-        data = json.loads(response.choices[0].message.content)
-        logger.info("classification cost: $%.4f", cost_from_response(MODEL, response))
+        data = extract_json(raw)
+        logger.info("classification cost: $%.4f", cost)
     except Exception as exc:
         logger.error("classification failed: %s", exc)
         return {"intent": "other", "reply": ""}
