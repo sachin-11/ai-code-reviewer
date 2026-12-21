@@ -165,3 +165,17 @@ def test_tool_sequence_collapses_consecutive_repeats():
     )
     assert tool_sequence(state) == "read_file -> apply_fix x3 -> read_file"
     assert tool_sequence(AgentState()) == "(no tools)"
+
+
+def test_verified_patch_with_nothing_run_fails_verify_ran():
+    from eval.trajectory_checks import check_verify_ran
+
+    checked = _patch(_issue("checked")).model_copy(update={"verified": True, "verify_ran": ["ruff"]})
+    unchecked = _patch(_issue("unchecked")).model_copy(update={"verified": True, "verify_ran": []})
+    rejected = _patch(_issue("rejected")).model_copy(update={"verified": False})
+
+    assert check_verify_ran(AgentState()).passed  # verify didn't run: nothing to judge
+    assert check_verify_ran(AgentState(verified_patches=[checked, rejected])).passed
+    result = check_verify_ran(AgentState(verified_patches=[checked, unchecked]))
+    assert not result.passed
+    assert result.offenders == ["unchecked"]

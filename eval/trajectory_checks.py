@@ -182,6 +182,19 @@ def check_within_budget(state: AgentState) -> CheckResult:
     return CheckResult("within_budget", not reasons, ", ".join(reasons), reasons)
 
 
+def check_verify_ran(state: AgentState) -> CheckResult:
+    """Every patch marked verified was actually checked by something (a
+    linter or tests). "Verified" with nothing run is how a broken fix ships
+    looking green. Passes trivially when verify didn't run (offline eval)."""
+    unchecked = [p.issue.title for p in state.verified_patches if p.verified and not p.verify_ran]
+    return CheckResult(
+        "verify_ran",
+        not unchecked,
+        f"{len(unchecked)} patch(es) 'verified' with no linter or tests run" if unchecked else "",
+        unchecked,
+    )
+
+
 CHECKS = (
     check_changed_code_seen,
     check_issues_on_changed_lines,
@@ -190,6 +203,7 @@ CHECKS = (
     check_no_repeated_calls,
     check_known_tools,
     check_within_budget,
+    check_verify_ran,
 )
 
 

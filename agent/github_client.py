@@ -356,7 +356,7 @@ def raise_fix_pr(
         logger.error("Failed to configure git identity: %s", exc.stderr)
         return None
 
-    applied_any = False
+    applied: list[Patch] = []
     for patch in verified:
         filepath = os.path.join(workspace, patch.file)
 
@@ -391,11 +391,11 @@ def raise_fix_pr(
                 capture_output=True,
                 text=True,
             )
-            applied_any = True
+            applied.append(patch)
         except subprocess.CalledProcessError as exc:
             logger.error("Failed to commit patch for %s: %s", patch.file, exc.stderr)
 
-    if not applied_any:
+    if not applied:
         return None
 
     try:
@@ -414,7 +414,7 @@ def raise_fix_pr(
         repo = get_repo()
         pull = repo.create_pull(
             title=f"AI fix for PR #{pr_number}",
-            body=f"Automated fixes for #{pr_number}.\n\n{FIX_PR_MARKER}",
+            body=f"Automated fixes for #{pr_number}.\n\n{_fix_list(applied)}\n\n{FIX_PR_MARKER}",
             head=branch_name,
             base=base_branch,
         )
@@ -428,6 +428,15 @@ def raise_fix_pr(
         logger.error("Failed to post approval prompt on fix PR #%s: %s", pull.number, exc)
 
     return pull.html_url
+
+
+def _fix_list(patches: list[Patch]) -> str:
+    """One line per fix, saying what actually checked it."""
+    lines = []
+    for p in patches:
+        checked = ", ".join(p.verify_ran) if p.verify_ran else "no linter or tests were available"
+        lines.append(f"- `{p.file}`: {p.issue.title} (checked by: {checked})")
+    return "\n".join(lines)
 
 
 def is_fix_pr(pr_number: int) -> bool:

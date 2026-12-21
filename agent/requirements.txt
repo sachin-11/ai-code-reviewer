@@ -7,3 +7,8 @@ python-dotenv>=1.0
 pinecone>=5.0
 langsmith>=0.18  # 0.11 can't wrap anthropic SDK 2.x clients
 boto3>=1.40
+# The verify node runs these against each staged fix; without them it can
+# only say "nothing to check", and the fix PR says so too.
+ruff>=0.6
+pytest>=8.0
+pytest-timeout>=2.3
