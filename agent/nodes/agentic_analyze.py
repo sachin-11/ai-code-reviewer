@@ -1,9 +1,11 @@
 import json
 import logging
 import os
+import re
 
 from agent import github_client, memory_store
 from agent.fingerprint import fingerprint as compute_fingerprint
+from agent.github_client import ALLOWED_EXTENSIONS
 from agent.llm_client import (
     claude_request_kwargs,
     claude_text,
@@ -50,10 +52,84 @@ SYSTEM_PROMPT = (
 )
 
 
+# Characters of diff sent in the first prompt. Was a hardcoded 8000, which
+# silently cut most PRs down to their first few files -- and since git orders
+# files alphabetically, .github/ config came first and the code changes were
+# never seen. Override with MAX_DIFF_CHARS.
+DEFAULT_MAX_DIFF_CHARS = 100_000
+
+
+def _max_diff_chars() -> int:
+    try:
+        return max(1000, int(os.environ.get("MAX_DIFF_CHARS", DEFAULT_MAX_DIFF_CHARS)))
+    except ValueError:
+        return DEFAULT_MAX_DIFF_CHARS
+
+
+_DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+
+def _split_diff_by_file(diff: str) -> list[tuple[str, str]]:
+    """[(path, chunk)] in diff order; text before the first header is dropped."""
+    chunks: list[tuple[str, list[str]]] = []
+    for line in diff.splitlines(keepends=True):
+        match = _DIFF_HEADER.match(line.rstrip("\r\n"))
+        if match:
+            chunks.append((match.group(2), [line]))
+        elif chunks:
+            chunks[-1][1].append(line)
+    return [(path, "".join(lines)) for path, lines in chunks]
+
+
+def _fit_diff(diff: str, limit: int) -> tuple[str, list[str]]:
+    """Fit the diff into `limit` characters, code files first.
+
+    Returns (diff_text, omitted_paths). Whole files are kept or dropped, so
+    the model never sees half a hunk; code files (the ones this reviewer
+    analyzes) go before config/docs so a limit cuts those first. If even the
+    first file doesn't fit on its own, its head is sent rather than nothing.
+    """
+    if len(diff) <= limit:
+        return diff, []
+
+    files = _split_diff_by_file(diff)
+    if not files:
+        return diff[:limit], []
+
+    ordered = sorted(files, key=lambda item: not item[0].endswith(ALLOWED_EXTENSIONS))
+    kept: list[str] = []
+    omitted: list[str] = []
+    used = 0
+    for path, chunk in ordered:
+        if used + len(chunk) <= limit:
+            kept.append(chunk)
+            used += len(chunk)
+        elif not kept:
+            kept.append(chunk[:limit])
+            used = limit
+            omitted.append(f"{path} (diff cut off partway)")
+        else:
+            omitted.append(path)
+    return "".join(kept), omitted
+
+
 def _build_user_prompt(state: AgentState) -> str:
     files_list = "\n".join(f"- {f}" for f in state.changed_files) or "(none)"
+    diff_text, omitted = _fit_diff(state.diff, _max_diff_chars())
+    if omitted:
+        logger.warning("diff over the size limit; omitted %d file(s): %s", len(omitted), omitted)
+    omitted_note = (
+        "## Diff truncated\n"
+        "The full diff was too large to include. These changed files are NOT "
+        "shown above; use read_file on any you need to review:\n"
+        + "\n".join(f"- {path}" for path in omitted)
+        + "\n\n"
+        if omitted
+        else ""
+    )
     return (
-        f"## Diff\n{state.diff[:8000]}\n\n"
+        f"## Diff\n{diff_text}\n\n"
+        f"{omitted_note}"
         f"## Changed files\n{files_list}\n\n"
         "Investigate this change using your tools, then report your findings "
         "in the required JSON format."
@@ -145,6 +221,48 @@ def _claude_step(client, messages: list, tools: list[dict]) -> tuple[list[tuple[
     return [], claude_text(response), cost
 
 
+# How far (in lines) a staged fix may sit from an issue's reported lines and
+# still count as fixing it: models often report the line of the call while
+# the fix's snippet starts a line or two earlier.
+FIX_MATCH_LINE_TOLERANCE = 3
+
+
+def _match_staged_fix(issue: Issue, staged_fixes: list[dict], used: set[int]) -> int | None:
+    """Index of the staged fix that addresses this issue, or None.
+
+    A file can carry several staged fixes (one per issue), so matching by
+    file alone attaches the wrong fix -- and the same one to every issue in
+    that file. Pick, among this file's unused fixes, the one whose snippet
+    overlaps the issue's lines (or sits closest to them, within tolerance).
+    If the file has exactly one unused fix and no line info to go on, use it.
+    """
+    candidates = [
+        i for i, fix in enumerate(staged_fixes) if fix.get("file") == issue.file and i not in used
+    ]
+    if not candidates:
+        return None
+
+    def distance(i: int) -> int | None:
+        fix = staged_fixes[i]
+        start, end = fix.get("line_start"), fix.get("line_end")
+        if start is None or end is None:
+            return None
+        if end < issue.line_start:
+            return issue.line_start - end
+        if start > issue.line_end:
+            return start - issue.line_end
+        return 0  # overlaps
+
+    located = [(distance(i), i) for i in candidates if distance(i) is not None]
+    if located:
+        best_distance, best = min(located)
+        if best_distance <= FIX_MATCH_LINE_TOLERANCE:
+            return best
+        return None
+
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _load_memory_and_scan_dismissals(pr_number: int) -> dict:
     memory = memory_store.load_memory()
 
@@ -180,7 +298,7 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             {"role": "user", "content": _build_user_prompt(state)},
         ]
 
-    staged_fixes: dict[str, dict] = {}
+    staged_fixes: list[dict] = []
     issues_raw: list[dict] = []
     fixed_indexes: list[int] = []
     cost_usd = 0.0
@@ -234,7 +352,7 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
                     result = {"error": str(exc)}
 
             if name == "apply_fix" and isinstance(result, dict) and result.get("staged"):
-                staged_fixes[result["file"]] = result
+                staged_fixes.append(result)
 
             tool_results.append((call_id, json.dumps(result)[:4000]))
 
@@ -264,13 +382,16 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
             continue
 
     patches: list[Patch] = []
+    used_fixes: set[int] = set()
     for idx in fixed_indexes:
         if not isinstance(idx, int) or idx < 0 or idx >= len(all_issues):
             continue
         issue = all_issues[idx]
-        staged = staged_fixes.get(issue.file)
-        if not staged:
+        fix_index = _match_staged_fix(issue, staged_fixes, used_fixes)
+        if fix_index is None:
             continue
+        used_fixes.add(fix_index)
+        staged = staged_fixes[fix_index]
         patches.append(
             Patch(
                 issue=issue,

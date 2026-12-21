@@ -211,7 +211,19 @@ def apply_fix(file: str, original: str, fixed: str, workspace: str) -> dict:
     if original not in content:
         return {"staged": False, "error": "original snippet not found verbatim in file"}
 
-    return {"staged": True, "file": file, "original_snippet": original, "fixed_snippet": fixed}
+    # 1-based line range of the snippet, so each staged fix can later be
+    # matched to the issue it addresses (a file can carry several fixes).
+    line_start = content.count("\n", 0, content.index(original)) + 1
+    line_end = line_start + original.count("\n")
+
+    return {
+        "staged": True,
+        "file": file,
+        "original_snippet": original,
+        "fixed_snippet": fixed,
+        "line_start": line_start,
+        "line_end": line_end,
+    }
 
 
 TOOL_SCHEMAS = [

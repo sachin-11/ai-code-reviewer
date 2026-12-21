@@ -1,0 +1,104 @@
+name: AI Code Review (reusable)
+
+# The review itself, shared by code-review.yml (pull_request events) and
+# auto-pr.yml (push to a branch with no PR yet). It runs the agent from the
+# PR head checkout, so a PR is reviewed with the reviewer code on its branch.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: number
+      head_sha:
+        required: true
+        type: string
+      base_sha:
+        required: true
+        type: string
+      head_ref:
+        required: true
+        type: string
+      base_ref:
+        required: true
+        type: string
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: "review-${{ inputs.pr_number }}"
+      cancel-in-progress: true
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: agent/requirements.txt
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: "**/package-lock.json"
+
+      - name: Install agent dependencies
+        run: pip install -r agent/requirements.txt
+
+      - name: Detect repo language
+        id: detect_lang
+        run: python agent/tools/detect_lang.py
+
+      - name: Install target repo Python dependencies
+        if: steps.detect_lang.outputs.lang == 'python' || steps.detect_lang.outputs.lang == 'mixed'
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          if [ -f pyproject.toml ]; then
+            pip install .
+          fi
+
+      - name: Install target repo Node dependencies
+        if: steps.detect_lang.outputs.lang == 'typescript' || steps.detect_lang.outputs.lang == 'mixed'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          fi
+
+      - name: Run AI code review
+        run: python -m agent.main
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
+          LANGCHAIN_TRACING_V2: ${{ secrets.LANGCHAIN_API_KEY != '' }}   # on only when the secret is set
+          LANGCHAIN_API_KEY: ${{ secrets.LANGCHAIN_API_KEY }}
+          LANGCHAIN_PROJECT: ${{ vars.LANGCHAIN_PROJECT || 'ai-code-reviewer' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MAX_COST_PER_REVIEW_USD: ${{ vars.MAX_COST_PER_REVIEW_USD || '1.00' }}
+          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '100000' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_HEAD_SHA: ${{ inputs.head_sha }}
+          PR_BASE_SHA: ${{ inputs.base_sha }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          HEAD_BRANCH: ${{ inputs.head_ref }}
+          BASE_BRANCH: ${{ inputs.base_ref }}
+          WORKSPACE: ${{ github.workspace }}
+
+      - name: Upload review output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-output
+          path: .review_output/
+          retention-days: 7
+          if-no-files-found: ignore
