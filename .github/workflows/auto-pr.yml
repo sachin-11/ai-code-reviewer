@@ -1,0 +1,89 @@
+name: Auto PR + AI Review
+
+# Push to any working branch and this opens a PR against the default branch
+# (if the branch has none yet) and reviews it straight away.
+#
+# The review has to run here rather than via code-review.yml: a PR opened
+# with GITHUB_TOKEN deliberately doesn't trigger other workflows. Later
+# pushes to a branch that already has an open PR are left to code-review.yml
+# (pull_request: synchronize), so each push is reviewed once.
+#
+# Needs repo Settings -> Actions -> General -> "Allow GitHub Actions to create
+# and approve pull requests" turned on.
+
+on:
+  push:
+    branches-ignore:
+      - main
+      - "ai-fix/**"          # the reviewer's own fix-PR branches
+      - ai-review-memory     # the reviewer's dismissal-memory branch
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: "auto-pr-${{ github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    # Skip branch deletions and pushes made by bots (including this reviewer).
+    if: github.event.deleted == false && !endsWith(github.actor, '[bot]')
+    outputs:
+      created: ${{ steps.pr.outputs.created }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      base_ref: ${{ steps.pr.outputs.base_ref }}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Open a PR if this branch has none
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.ref_name }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing is already open for $BRANCH; code-review.yml reviews new pushes to it."
+            exit 0
+          fi
+
+          ahead=$(git rev-list --count "origin/$BASE..HEAD")
+          if [ "$ahead" -eq 0 ]; then
+            echo "$BRANCH has no commits ahead of $BASE; nothing to open a PR for."
+            exit 0
+          fi
+
+          title=$(git log -1 --format=%s)
+          body=$(printf 'Opened automatically on push to `%s` so the AI reviewer can run.\n\nCommits:\n%s\n' \
+            "$BRANCH" "$(git log --format='- %s' "origin/$BASE..HEAD")")
+          url=$(gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body "$body")
+          echo "Opened $url"
+
+          gh pr view "$url" --json number,headRefOid,baseRefOid,baseRefName \
+            --jq '"pr_number=\(.number)\nhead_sha=\(.headRefOid)\nbase_sha=\(.baseRefOid)\nbase_ref=\(.baseRefName)"' \
+            >> "$GITHUB_OUTPUT"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+  review:
+    needs: open-pr
+    if: needs.open-pr.outputs.created == 'true'
+    uses: ./.github/workflows/review-job.yml
+    with:
+      pr_number: ${{ fromJSON(needs.open-pr.outputs.pr_number) }}
+      head_sha: ${{ needs.open-pr.outputs.head_sha }}
+      base_sha: ${{ needs.open-pr.outputs.base_sha }}
+      head_ref: ${{ github.ref_name }}
+      base_ref: ${{ needs.open-pr.outputs.base_ref }}
+    secrets: inherit
