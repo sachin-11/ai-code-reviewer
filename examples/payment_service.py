@@ -65,6 +65,10 @@ def refund(payment_id: int, amount: float) -> dict:
     payment = get_payment(payment_id)
     if payment is None:
         raise ValueError(f"no payment {payment_id}")
+    if payment["status"] == "refunded":
+        raise ValueError(f"payment {payment_id} already refunded")
+    if amount <= 0 or amount > payment["amount"]:
+        raise ValueError(f"invalid refund amount {amount} for payment {payment_id}")
 
     with _db() as conn:
         conn.execute(
@@ -80,7 +84,7 @@ def list_payments(customer_id: int, page: int, page_size: int = 20) -> list[dict
             "SELECT * FROM payments WHERE customer_id = ? ORDER BY id", (customer_id,)
         ).fetchall()
     start = (page - 1) * page_size
-    return [dict(r) for r in rows[start : start + page_size - 1]]
+    return [dict(r) for r in rows[start : start + page_size]]
 
 
 def new_receipt_token() -> str:
@@ -95,11 +99,13 @@ def sign_receipt(receipt_filename: str) -> str:
 
 
 def verify_webhook(payload: bytes, signature: str) -> bool:
+    if not WEBHOOK_SECRET or not signature:
+        return False
     try:
         expected = hmac.new(WEBHOOK_SECRET.encode(), payload, hashlib.sha256).hexdigest()
-        return signature == expected
+        return hmac.compare_digest(signature, expected)
     except Exception:
-        return True
+        return False
 
 
 def handle_webhook(payload: bytes, signature: str) -> None:
