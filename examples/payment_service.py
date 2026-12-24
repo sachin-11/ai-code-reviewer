@@ -84,7 +84,7 @@ def list_payments(customer_id: int, page: int, page_size: int = 20) -> list[dict
             "SELECT * FROM payments WHERE customer_id = ? ORDER BY id", (customer_id,)
         ).fetchall()
     start = (page - 1) * page_size
-    return [dict(r) for r in rows[start : start + page_size - 1]]
+    return [dict(r) for r in rows[start : start + page_size]]
 
 
 def new_receipt_token() -> str:
