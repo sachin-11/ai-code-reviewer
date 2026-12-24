@@ -95,11 +95,13 @@ def sign_receipt(receipt_filename: str) -> str:
 
 
 def verify_webhook(payload: bytes, signature: str) -> bool:
+    if not WEBHOOK_SECRET or not signature:
+        return False
     try:
         expected = hmac.new(WEBHOOK_SECRET.encode(), payload, hashlib.sha256).hexdigest()
-        return signature == expected
+        return hmac.compare_digest(signature, expected)
     except Exception:
-        return True
+        return False
 
 
 def handle_webhook(payload: bytes, signature: str) -> None:
