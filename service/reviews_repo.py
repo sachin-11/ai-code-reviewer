@@ -59,8 +59,9 @@ def record_review(
                 cur.execute(
                     """
                     INSERT INTO review_issues
-                        (review_id, fingerprint, file, category, severity, title, confidence, fixable)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        (review_id, fingerprint, file, category, severity, title, confidence, fixable,
+                         line_start, description, suggestion)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         review_id,
@@ -71,6 +72,9 @@ def record_review(
                         issue["title"],
                         issue["confidence"],
                         issue["fixable"],
+                        issue.get("line_start"),
+                        issue.get("description"),
+                        issue.get("suggestion"),
                     ),
                 )
         conn.commit()
@@ -118,14 +122,166 @@ def get_review_history(repo_full_name: str, limit: int = 20) -> list[dict]:
             )
             severity_rows = cur.fetchall()
 
+            cur.execute(
+                """
+                SELECT review_id, SUM(issues_judged) AS judged, SUM(issues_valid) AS valid
+                FROM eval_samples
+                WHERE review_id = ANY(%s)
+                GROUP BY review_id
+                """,
+                (review_ids,),
+            )
+            eval_by_review = {row["review_id"]: row for row in cur.fetchall()}
+
     severity_by_review: dict[int, dict[str, int]] = {}
     for row in severity_rows:
         severity_by_review.setdefault(row["review_id"], {})[row["severity"]] = row["count"]
 
     for review in reviews:
         review["severity_breakdown"] = severity_by_review.get(review["id"], {})
+        judged = eval_by_review.get(review["id"])
+        # None, not 0: "not judged" must not read as "0% accurate".
+        review["eval_judged"] = int(judged["judged"]) if judged else None
+        review["eval_valid"] = int(judged["valid"]) if judged else None
 
     return reviews
+
+
+def _normalize_title(title: str) -> str:
+    return " ".join((title or "").lower().split())
+
+
+def get_review_detail(review_id: int) -> Optional[dict]:
+    """One review with every finding and, where the online judge sampled
+    it, that finding's verdict. None if there is no such review."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, repo_full_name, pr_number, head_sha, base_sha, issue_count,
+                       verified_patch_count, fix_pr_url, summary, cost_usd, trace_url,
+                       latency_seconds, iteration_count, hit_max_iterations, hit_cost_cap,
+                       node_latencies, created_at
+                FROM reviews
+                WHERE id = %s
+                """,
+                (review_id,),
+            )
+            review = cur.fetchone()
+            if review is None:
+                return None
+
+            cur.execute(
+                """
+                SELECT id, fingerprint, file, line_start, category, severity, title,
+                       description, suggestion, confidence, fixable, dismissed
+                FROM review_issues
+                WHERE review_id = %s
+                ORDER BY CASE severity
+                    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, id
+                """,
+                (review_id,),
+            )
+            issues = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT issues_judged, issues_valid, details, created_at
+                FROM eval_samples
+                WHERE review_id = %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (review_id,),
+            )
+            sample = cur.fetchone()
+
+    # The judge answers per finding by title; match those back to the rows.
+    verdicts: dict[str, dict] = {}
+    for result in ((sample or {}).get("details") or {}).get("results", []):
+        verdicts.setdefault(_normalize_title(result.get("title", "")), result)
+
+    for issue in issues:
+        verdict = verdicts.get(_normalize_title(issue["title"]))
+        issue["verdict"] = verdict.get("status") if verdict else None
+        issue["verdict_reason"] = verdict.get("reason") if verdict else None
+
+    review["issues"] = issues
+    review["severity_breakdown"] = {}
+    for issue in issues:
+        review["severity_breakdown"][issue["severity"]] = review["severity_breakdown"].get(issue["severity"], 0) + 1
+    review["eval_judged"] = sample["issues_judged"] if sample else None
+    review["eval_valid"] = sample["issues_valid"] if sample else None
+    review["eval_judged_at"] = sample["created_at"] if sample else None
+    return review
+
+
+def get_unjudged_reviews(repo_full_name: str, limit: int) -> list[dict]:
+    """Reviews with findings but no online-eval sample yet (for backfill)."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.id, r.pr_number, r.base_sha, r.head_sha
+                FROM reviews r
+                WHERE r.repo_full_name = %s
+                  AND r.issue_count > 0
+                  AND NOT EXISTS (SELECT 1 FROM eval_samples es WHERE es.review_id = r.id)
+                ORDER BY r.created_at DESC
+                LIMIT %s
+                """,
+                (repo_full_name, limit),
+            )
+            return cur.fetchall()
+
+
+def record_offline_eval_run(run: dict) -> int:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO eval_runs
+                    (model, recall, false_positive_rate, expected_total, caught_total,
+                     reported_total, false_positive_total, cost_usd, passed, cases)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    run.get("model"),
+                    run["recall"],
+                    run["false_positive_rate"],
+                    run["expected_total"],
+                    run["caught_total"],
+                    run["reported_total"],
+                    run["false_positive_total"],
+                    run.get("cost_usd", 0.0),
+                    run["passed"],
+                    Jsonb(run["cases"]),
+                ),
+            )
+            run_id = cur.fetchone()["id"]
+        conn.commit()
+    return run_id
+
+
+def get_offline_eval_runs(limit: int = 10) -> list[dict]:
+    """Newest first; `cases` only on the newest, the rest are for the trend."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, model, recall, false_positive_rate, expected_total, caught_total,
+                       reported_total, false_positive_total, cost_usd, passed, cases, created_at
+                FROM eval_runs
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            runs = cur.fetchall()
+    for run in runs[1:]:
+        run.pop("cases", None)
+    return runs
 
 
 def get_false_positive_rate(repo_full_name: str) -> dict:

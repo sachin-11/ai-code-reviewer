@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from agent import github_client
 from service import reviews_repo
@@ -40,3 +40,13 @@ async def review_eval(repo: str = Query(...)):
 @router.get("/latency")
 async def review_latency(repo: str = Query(...)):
     return reviews_repo.get_latency_summary(repo)
+
+
+# Last on purpose: the literal paths above (/repos, /stats, ...) must match
+# before this one would try to read them as an id.
+@router.get("/{review_id}")
+async def review_detail(review_id: int):
+    review = reviews_repo.get_review_detail(review_id)
+    if review is None:
+        raise HTTPException(status_code=404, detail="review not found")
+    return review

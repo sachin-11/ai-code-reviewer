@@ -206,3 +206,24 @@ def test_failed_enqueue_hides_the_error_and_lets_the_retry_through(client, monke
     monkeypatch.setattr(queue, "enqueue", real_enqueue)
     retry = _post(client, "pull_request", _PR_OPENED, delivery="d-9")
     assert retry.json() == {"status": "queued", "job": "review_pr"}
+
+
+def test_review_detail_404_for_unknown_id(client, monkeypatch):
+    from service import reviews_repo
+
+    monkeypatch.setattr(reviews_repo, "get_review_detail", lambda review_id: None)
+    assert client.get("/api/reviews/123").status_code == 404
+
+
+def test_review_detail_route_does_not_swallow_literal_paths(client, monkeypatch):
+    from service import reviews_repo
+
+    monkeypatch.setattr(reviews_repo, "get_false_positive_rate", lambda repo: {"total": 0})
+    assert client.get("/api/reviews/stats?repo=org/repo").json() == {"total": 0}
+
+
+def test_offline_eval_endpoint(client, monkeypatch):
+    from service import reviews_repo
+
+    monkeypatch.setattr(reviews_repo, "get_offline_eval_runs", lambda limit: [{"id": 1, "recall": 0.8}])
+    assert client.get("/api/eval/offline").json() == {"runs": [{"id": 1, "recall": 0.8}]}

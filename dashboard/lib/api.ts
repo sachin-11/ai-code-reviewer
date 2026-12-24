@@ -20,6 +20,69 @@ export interface Review {
   node_latencies: Record<string, number> | null;
   created_at: string;
   severity_breakdown: Partial<Record<Severity, number>>;
+  // Online LLM-judge result; null when this review was never sampled.
+  eval_judged: number | null;
+  eval_valid: number | null;
+}
+
+export type Verdict = "valid" | "false_positive";
+
+export interface ReviewIssue {
+  id: number;
+  file: string;
+  line_start: number | null;
+  category: string;
+  severity: Severity;
+  title: string;
+  description: string | null;
+  suggestion: string | null;
+  confidence: number;
+  fixable: boolean;
+  dismissed: boolean;
+  verdict: Verdict | null;
+  verdict_reason: string | null;
+}
+
+export interface ReviewDetail extends Review {
+  hit_cost_cap: boolean;
+  issues: ReviewIssue[];
+  eval_judged_at: string | null;
+}
+
+export type ExpectedStatus = "caught" | "missed";
+export type ReportedStatus = "matches_expected" | "valid_extra" | "false_positive";
+
+export interface OfflineEvalCase {
+  name: string;
+  file?: string;
+  issues_found: number;
+  caught: number;
+  missed: number;
+  valid_extra: number;
+  false_positives: number;
+  cost_usd: number;
+  iterations: number;
+  tool_calls: number;
+  tools: string;
+  trajectory_ok: boolean;
+  failed_checks: string[];
+  expected?: { description: string; status: ExpectedStatus }[];
+  reported?: { title: string; severity: Severity; category: string; status: ReportedStatus }[];
+}
+
+export interface OfflineEvalRun {
+  id: number;
+  model: string | null;
+  recall: number;
+  false_positive_rate: number;
+  expected_total: number;
+  caught_total: number;
+  reported_total: number;
+  false_positive_total: number;
+  cost_usd: number;
+  passed: boolean;
+  created_at: string;
+  cases?: OfflineEvalCase[];
 }
 
 export interface CostSummary {
@@ -80,4 +143,19 @@ export function getEvalSummary(repo: string): Promise<EvalQualitySummary> {
 
 export function getLatencySummary(repo: string): Promise<LatencySummary> {
   return fetchJson(`/api/reviews/latency?repo=${encodeURIComponent(repo)}`);
+}
+
+export function getReviewDetail(id: string): Promise<ReviewDetail> {
+  return fetchJson(`/api/reviews/${encodeURIComponent(id)}`);
+}
+
+// Null when the API has no benchmark endpoint or no run yet: the dashboard
+// still renders, the benchmark parts just say so.
+export async function getOfflineEvalRuns(limit = 10): Promise<OfflineEvalRun[] | null> {
+  try {
+    const data = await fetchJson<{ runs: OfflineEvalRun[] }>(`/api/eval/offline?limit=${limit}`);
+    return data.runs;
+  } catch {
+    return null;
+  }
 }

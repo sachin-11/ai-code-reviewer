@@ -1,4 +1,6 @@
+import Link from "next/link";
 import type { Review } from "@/lib/api";
+import { AccuracyMeter } from "./EvalBits";
 import { EmptyStateIcon, ExternalLinkIcon } from "./icons";
 import { SeverityBadges } from "./SeverityBadges";
 
@@ -63,6 +65,9 @@ export function ReviewHistoryTable({ reviews }: { reviews: Review[] }) {
             <th className="font-display px-4 py-3 text-xs font-semibold uppercase tracking-wide">
               Issues found
             </th>
+            <th className="font-display px-4 py-3 text-xs font-semibold uppercase tracking-wide">
+              Accuracy
+            </th>
             <th className="font-display px-4 py-3 text-right text-xs font-semibold uppercase tracking-wide">
               Verified fixes
             </th>
@@ -81,14 +86,23 @@ export function ReviewHistoryTable({ reviews }: { reviews: Review[] }) {
               key={review.id}
               className="border-b border-grid last:border-0 hover:bg-plane/60"
             >
-              <td className="font-mono-data px-4 py-3 font-medium text-ink-primary">
-                #{review.pr_number}
+              <td className="px-4 py-3">
+                <Link
+                  href={`/reviews/${review.id}?repo=${encodeURIComponent(review.repo_full_name)}`}
+                  className="font-mono-data font-medium text-series-1 underline decoration-transparent underline-offset-2 hover:decoration-current"
+                  title="See what this review caught"
+                >
+                  #{review.pr_number}
+                </Link>
               </td>
               <td className="px-4 py-3 whitespace-nowrap text-ink-secondary">
                 {formatDate(review.created_at)}
               </td>
               <td className="px-4 py-3">
                 <SeverityBadges breakdown={review.severity_breakdown} />
+              </td>
+              <td className="px-4 py-3">
+                <AccuracyMeter valid={review.eval_valid} judged={review.eval_judged} />
               </td>
               <td className="font-mono-data tabular px-4 py-3 text-right text-ink-primary">
                 {review.verified_patch_count > 0 ? (
@@ -116,11 +130,14 @@ export function ReviewHistoryTable({ reviews }: { reviews: Review[] }) {
               </td>
               <td className="px-4 py-3">
                 <div className="flex flex-wrap gap-1.5">
+                  <Link
+                    href={`/reviews/${review.id}?repo=${encodeURIComponent(review.repo_full_name)}`}
+                    className="inline-flex items-center rounded-md border border-border px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-series-1 hover:text-series-1"
+                  >
+                    Details
+                  </Link>
                   {review.fix_pr_url && <LinkPill href={review.fix_pr_url} label="Fix PR" />}
                   {review.trace_url && <LinkPill href={review.trace_url} label="Trace" />}
-                  {!review.fix_pr_url && !review.trace_url && (
-                    <span className="text-ink-muted">—</span>
-                  )}
                 </div>
               </td>
             </tr>

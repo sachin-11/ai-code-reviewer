@@ -168,3 +168,91 @@ def test_latency_summary_with_no_reviews_has_no_rate(postgres_conn):
     assert summary["review_count"] == 0
     assert summary["avg_latency_seconds"] is None
     assert summary["hit_max_iterations_rate"] is None
+
+
+def _clear(conn):
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM reviews WHERE repo_full_name = %s", (TEST_REPO,))
+    conn.commit()
+
+
+def _issue(title, severity="high", **extra):
+    return {
+        "fingerprint": f"fp-{title}", "file": "app.py", "category": "bug", "severity": severity,
+        "title": title, "confidence": 0.9, "fixable": True, **extra,
+    }
+
+
+def test_review_detail_carries_findings_and_judge_verdicts(postgres_conn):
+    init_schema()
+    _clear(postgres_conn)
+    review_id = reviews_repo.record_review(
+        TEST_REPO, 7, "head", "base",
+        [
+            _issue("Low thing", "low"),
+            _issue("SQL injection in login", "critical", line_start=12, description="f-string query", suggestion="bind params"),
+        ],
+        0, None, None,
+    )
+    reviews_repo.record_eval_sample(review_id, 2, 1, {"results": [
+        # The judge's casing/spacing differs from the stored title: still matched.
+        {"title": "sql  injection in LOGIN", "status": "valid", "reason": "user input reaches the query"},
+        {"title": "Low thing", "status": "false_positive", "reason": "not a bug"},
+    ]})
+
+    detail = reviews_repo.get_review_detail(review_id)
+
+    assert [i["title"] for i in detail["issues"]] == ["SQL injection in login", "Low thing"]  # by severity
+    sqli = detail["issues"][0]
+    assert (sqli["line_start"], sqli["description"], sqli["suggestion"]) == (12, "f-string query", "bind params")
+    assert (sqli["verdict"], sqli["verdict_reason"]) == ("valid", "user input reaches the query")
+    assert detail["issues"][1]["verdict"] == "false_positive"
+    assert (detail["eval_judged"], detail["eval_valid"]) == (2, 1)
+    assert detail["severity_breakdown"] == {"critical": 1, "low": 1}
+
+    history = reviews_repo.get_review_history(TEST_REPO)
+    assert (history[0]["eval_judged"], history[0]["eval_valid"]) == (2, 1)
+    _clear(postgres_conn)
+
+
+def test_unjudged_review_reads_as_not_judged_not_zero(postgres_conn):
+    init_schema()
+    _clear(postgres_conn)
+    review_id = reviews_repo.record_review(TEST_REPO, 8, "h", "b", [_issue("x")], 0, None, None)
+
+    assert reviews_repo.get_review_history(TEST_REPO)[0]["eval_judged"] is None
+    detail = reviews_repo.get_review_detail(review_id)
+    assert detail["eval_judged"] is None and detail["issues"][0]["verdict"] is None
+    assert [r["id"] for r in reviews_repo.get_unjudged_reviews(TEST_REPO, 10)] == [review_id]
+    _clear(postgres_conn)
+
+
+def test_missing_review_detail_is_none(postgres_conn):
+    init_schema()
+    assert reviews_repo.get_review_detail(2_000_000_000) is None
+
+
+def test_offline_eval_runs_newest_first_with_cases_only_on_newest(postgres_conn):
+    init_schema()
+    with postgres_conn.cursor() as cur:
+        cur.execute("DELETE FROM eval_runs WHERE model = 'pytest-model'")
+    postgres_conn.commit()
+
+    def run(recall):
+        return {
+            "model": "pytest-model", "recall": recall, "false_positive_rate": 0.1, "expected_total": 10,
+            "caught_total": int(recall * 10), "reported_total": 10, "false_positive_total": 1,
+            "cost_usd": 0.2, "passed": recall >= 0.7, "cases": [{"name": "sqli", "caught": 1, "missed": 0}],
+        }
+
+    older = reviews_repo.record_offline_eval_run(run(0.6))
+    newer = reviews_repo.record_offline_eval_run(run(0.9))
+    runs = [r for r in reviews_repo.get_offline_eval_runs(50) if r["model"] == "pytest-model"]
+
+    assert [r["id"] for r in runs] == [newer, older]
+    assert runs[0]["cases"] == [{"name": "sqli", "caught": 1, "missed": 0}]
+    assert "cases" not in runs[1]
+
+    with postgres_conn.cursor() as cur:
+        cur.execute("DELETE FROM eval_runs WHERE model = 'pytest-model'")
+    postgres_conn.commit()

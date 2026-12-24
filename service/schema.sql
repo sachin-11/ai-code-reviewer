@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS review_issues (
     dismissed BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+-- What the finding said, for the review detail page. Older rows have NULLs.
+ALTER TABLE review_issues ADD COLUMN IF NOT EXISTS line_start INTEGER;
+ALTER TABLE review_issues ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE review_issues ADD COLUMN IF NOT EXISTS suggestion TEXT;
+
 CREATE TABLE IF NOT EXISTS eval_samples (
     id SERIAL PRIMARY KEY,
     review_id INTEGER NOT NULL REFERENCES reviews(id) ON DELETE CASCADE,
@@ -50,6 +55,24 @@ CREATE TABLE IF NOT EXISTS eval_samples (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- One row per offline eval run against the golden dataset
+-- (eval/run_offline_eval.py --save). Not repo-scoped: it grades the agent.
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id SERIAL PRIMARY KEY,
+    model TEXT,
+    recall DOUBLE PRECISION NOT NULL,
+    false_positive_rate DOUBLE PRECISION NOT NULL,
+    expected_total INTEGER NOT NULL,
+    caught_total INTEGER NOT NULL,
+    reported_total INTEGER NOT NULL,
+    false_positive_total INTEGER NOT NULL,
+    cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+    passed BOOLEAN NOT NULL,
+    cases JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_created_at ON eval_runs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reviews_repo ON reviews (repo_full_name, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reviews_created_at ON reviews (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_review_issues_review ON review_issues (review_id);

@@ -127,6 +127,9 @@ def _record_review_history(
                 "title": issue.title,
                 "confidence": issue.confidence,
                 "fixable": issue.fixable,
+                "line_start": issue.line_start,
+                "description": issue.description,
+                "suggestion": issue.suggestion,
             }
             for issue in issues
         ]

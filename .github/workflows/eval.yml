@@ -19,14 +19,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: agent/requirements.txt
+          cache-dependency-path: |
+            agent/requirements.txt
+            service/requirements.txt
 
       - name: Install dependencies
-        run: pip install -r agent/requirements.txt
+        # service/ deps too: --save writes the run to Postgres for the dashboard.
+        run: pip install -r service/requirements.txt
 
       - name: Run offline eval against the golden dataset
-        run: python -m eval.run_offline_eval
+        run: python -m eval.run_offline_eval --save
         env:
+          # Optional: the hosted service's Postgres (its public URL), so the
+          # dashboard's Benchmark page shows this run. Unset: not saved.
+          DATABASE_URL: ${{ secrets.EVAL_DATABASE_URL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           ANTHROPIC_WORKSPACE_ID: ${{ secrets.ANTHROPIC_WORKSPACE_ID }}
           LANGCHAIN_TRACING_V2: ${{ secrets.LANGCHAIN_API_KEY != '' }}   # on only when the secret is set
