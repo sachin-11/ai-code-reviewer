@@ -42,6 +42,9 @@ class Patch(BaseModel):
     # Which checks actually ran on this patch, e.g. ["ruff", "pytest 1 file(s)"].
     # Empty on a verified patch means nothing was available to check it.
     verify_ran: list[str] = Field(default_factory=list)
+    # Checks deliberately not run because they would execute the PR's code
+    # and that was not allowed (see AgentState.allow_code_execution).
+    verify_skipped: list[str] = Field(default_factory=list)
 
 
 class ReviewResult(BaseModel):
@@ -69,6 +72,11 @@ class AgentState(BaseModel):
     base_branch: str = ""
     repo_full_name: str = ""
     workspace: str = ""
+    # Whether checks may execute code from the PR (tests, eslint, the
+    # run_tests tool). True in CI mode, where the runner is throwaway and a
+    # fork's PR gets no secrets; the hosted service decides per PR (see
+    # service/jobs.py). agent/sandbox.py decides *how* such code runs.
+    allow_code_execution: bool = True
     cost_usd: float = 0.0
     iteration_count: int = 0
     hit_max_iterations: bool = False

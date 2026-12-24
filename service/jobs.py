@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from agent import github_client
+from agent import github_client, sandbox
 from agent.fingerprint import fingerprint as compute_fingerprint
 from agent.graph import build_graph
 from agent.llm_client import tracing_enabled
@@ -29,6 +29,30 @@ ONLINE_EVAL_SAMPLE_RATE = float(os.environ.get("ONLINE_EVAL_SAMPLE_RATE", "0.15"
 # reviews (one shared bill) -- independent of agentic_analyze's
 # MAX_COST_PER_REVIEW_USD, which only bounds a single review's own spend.
 DAILY_COST_CAP_USD = float(os.environ.get("DAILY_COST_CAP_USD", "5.0"))
+
+
+# GitHub's author_association values for people who already have write
+# access to the repo: running their code is no new trust.
+TRUSTED_AUTHOR_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def _may_execute_pr_code(payload: dict) -> bool:
+    """Whether checks may run this PR's code (tests, eslint, run_tests).
+
+    In a docker sandbox, always: the code gets no network, no secrets and a
+    read-only view of its own checkout. Otherwise the code would run next to
+    this worker's secrets, so only for PRs that come from a branch of the
+    repo itself, by someone with write access. Missing fields (an event
+    queued before they existed) count as untrusted.
+    """
+    if not sandbox.can_execute():
+        return False
+    if sandbox.isolated():
+        return True
+    return (
+        payload.get("is_fork") is False
+        and payload.get("author_association") in TRUSTED_AUTHOR_ASSOCIATIONS
+    )
 
 
 def _extract(result, key: str):
@@ -191,7 +215,14 @@ def handle_review_pr(payload: dict) -> None:
             base_branch=payload["base_branch"],
             repo_full_name=repo_full_name,
             workspace=workspace,
+            allow_code_execution=_may_execute_pr_code(payload),
         )
+        if not state.allow_code_execution:
+            logger.info(
+                "%s#%s: PR code will not be executed (sandbox=%s, fork=%s, author_association=%s)",
+                repo_full_name, payload["pr_number"], sandbox.mode(),
+                payload.get("is_fork"), payload.get("author_association"),
+            )
         run_id = str(uuid.uuid4())
         started_at = time.time()
         final_state = build_graph().invoke(

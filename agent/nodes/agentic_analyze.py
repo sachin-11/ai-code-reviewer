@@ -289,7 +289,8 @@ def agentic_analyze_node(state: AgentState) -> AgentState:
     client = get_anthropic_client() if claude else get_openai_client()
     claude_tools = _claude_tools() if claude else []
     dispatch = build_tool_dispatch(
-        state.workspace, state.pr_number, memory["author_notes"], state.repo_full_name
+        state.workspace, state.pr_number, memory["author_notes"], state.repo_full_name,
+        allow_code_execution=state.allow_code_execution,
     )
 
     fitted = _fit_diff(state.diff, _max_diff_chars())

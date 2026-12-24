@@ -18,8 +18,8 @@ def test_redact_empty_token_is_noop():
 def test_successful_clone_and_checkout_then_cleanup():
     calls = []
 
-    def fake_run(cmd, cwd=None, check=True, capture_output=True, text=True):
-        calls.append((cmd, cwd))
+    def fake_run(cmd, cwd=None, check=True, capture_output=True, text=True, env=None):
+        calls.append((cmd, cwd, env))
         result = MagicMock()
         result.returncode = 0
         return result
@@ -28,7 +28,12 @@ def test_successful_clone_and_checkout_then_cleanup():
         ws = clone_workspace("org/repo", "abc123sha", "TOKEN_XYZ")
 
     assert os.path.isdir(ws)
-    assert "TOKEN_XYZ" in calls[0][0][3]
+    clone_cmd, _, clone_env = calls[0]
+    # The token reaches git only through its environment: never the command
+    # line, never the URL (which git would save in .git/config).
+    assert not any("TOKEN_XYZ" in part for part in clone_cmd)
+    assert "https://github.com/org/repo.git" in clone_cmd
+    assert clone_env["AI_REVIEW_GIT_TOKEN"] == "TOKEN_XYZ"
     assert calls[1][1] == ws
     assert calls[1][0][-1] == "abc123sha"
 
@@ -37,7 +42,7 @@ def test_successful_clone_and_checkout_then_cleanup():
 
 
 def test_failed_clone_redacts_token_from_error_and_from_context():
-    def fake_run(cmd, cwd=None, check=True, capture_output=True, text=True):
+    def fake_run(cmd, cwd=None, check=True, capture_output=True, text=True, env=None):
         raise subprocess.CalledProcessError(
             128,
             cmd,

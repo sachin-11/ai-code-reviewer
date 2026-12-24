@@ -81,6 +81,8 @@ sequenceDiagram
 
 - **Agentic analysis** — GPT-4o tool-calling loop, not a single-shot prompt; see table above.
 - **Verified fixes** — patches are lint/test-checked in a scratch copy before ever being proposed; unverified patches are reported but not opened as a PR.
+- **Sandboxed PR code** (`agent/sandbox.py`) — tests and eslint execute the PR author's code, so they never run next to the worker's secrets: either in a locked-down container (`SANDBOX_MODE=docker`) or, without one, only for PRs from a branch of the repo by someone with write access. See "Running PR code safely" below.
+- **Idempotent webhooks** — each `X-GitHub-Delivery` id is claimed atomically in Redis (`SET NX`, 24h TTL), so GitHub's retries and manual redeliveries never start a second review, a second set of comments or a second fix PR.
 - **Approve/reject fix PRs by comment** — a fix PR carries a marker + an approval-prompt comment; replying `approve` or `reject` on that thread (via the `issue_comment` webhook, `agent/nodes/fix_pr_decision.py`) merges or closes it, but only for commenters with write access to the repo (checked via the GitHub API, not assumed). Nothing merges without that explicit approval — the bot never merges on its own.
 - **GitHub App auth** (hosted mode) — set `GITHUB_APP_ID` + `GITHUB_APP_PRIVATE_KEY` (+ `GITHUB_APP_SLUG`) and every GitHub API call and git clone/push uses a per-installation token instead of `GITHUB_TOKEN`. This is what makes the approve/reject guard above actually work correctly: a shared personal token gives the bot and a human reviewer the same identity, so the "ignore my own comment" check would block that person from ever approving (confirmed live before this existed) -- a GitHub App has a genuinely separate identity (`<slug>[bot]`). It also means adding the tool to a new repo is just installing the App on it, no per-repo webhook to configure (see "New repo, one deployment" below). CI mode keeps using `GITHUB_TOKEN` as-is -- GitHub Actions already provides its own scoped per-run token.
 - **Memory & learning** (`agent/memory_store.py`) — findings are fingerprinted; a 👎 reaction on a bot comment is scanned and recorded as a dismissal on a dedicated `ai-review-memory` git branch (`memory.json`), so the same finding is never reported again, and a per-author `dismiss_counts` profile feeds the `check_author_style` tool.
@@ -196,10 +198,58 @@ infra or code:
 | `ONLINE_EVAL_SAMPLE_RATE` | `service/.env` | no (default `0.15`) | fraction of production reviews sampled for LLM-judge quality checks |
 | `MAX_COST_PER_REVIEW_USD` | `.env` | no (default `0.50`) | hard cap on a single review's own OpenAI spend |
 | `DAILY_COST_CAP_USD` | `service/.env` | no (default `5.00`) | rolling 24h cap on total spend across every repo; new reviews are skipped once reached |
+| `SANDBOX_MODE` | `.env` | no (default `local`) | how PR code (tests, eslint) runs: `docker` (isolated container), `local` (scrubbed env; hosted mode then runs it only for trusted authors), `off` (never). Unknown values count as `off` |
+| `SANDBOX_IMAGE` / `SANDBOX_MEMORY` / `SANDBOX_CPUS` / `SANDBOX_PIDS_LIMIT` | `.env` | no (`ai-reviewer-sandbox:latest` / `1g` / `1` / `256`) | container image and limits for `SANDBOX_MODE=docker` |
 
 `load_dotenv()` is called with explicit paths in every entrypoint (root `.env` then a
 local `.env` if present) — see the comment in `service/main.py` — because an unqualified
 call resolves relative to the *calling file's* directory, not the CWD.
+
+---
+
+## Running PR code safely
+
+Verifying a patch means running the repo's tests, and `pytest` imports the
+PR's `conftest.py`. That file is written by whoever opened the pull request.
+Run inside the worker, it would see the LLM API keys, the GitHub App private
+key (which can act on *every* installation, not just this repo) and
+`DATABASE_URL`. So code from the PR goes through `agent/sandbox.py`:
+
+| `SANDBOX_MODE` | Where PR code runs | Hosted mode runs it for |
+|---|---|---|
+| `docker` | throwaway container: `--network none`, read-only root and read-only checkout, no env vars, `--cap-drop ALL`, `no-new-privileges`, non-root user, memory/CPU/pid limits, killed on timeout | every PR |
+| `local` (default) | the worker machine, with only `PATH`/`HOME`-style variables passed on. This is defense in depth, not isolation: the code still has the network and the worker user's files | only PRs from a branch of the repo itself whose author is `OWNER`, `MEMBER` or `COLLABORATOR` |
+| `off` | nowhere | nobody |
+
+When a check is skipped, the patch records it in `verify_skipped`, and the
+fix PR says "not run for this PR's code: tests". It never claims a check ran
+when it didn't. ruff and flake8 only read files, so they always run locally,
+also with a scrubbed environment. flake8 runs with `--isolated`: a repo's
+`[flake8:local-plugins]` config would otherwise make it import the PR's own
+modules.
+
+Enabling docker mode:
+
+```bash
+docker build -t ai-reviewer-sandbox:latest sandbox/
+# worker env: SANDBOX_MODE=docker
+```
+
+The worker needs a Docker daemon. If the worker itself runs in a container
+and reaches the host's daemon through `/var/run/docker.sock`, the checkout
+must live at the same path on the host and in the worker (for example, set
+`TMPDIR=/srv/ai-review` and mount `/srv/ai-review:/srv/ai-review`), because
+bind-mount paths are resolved on the host.
+
+The checkout itself holds no credential either: `service/workspace.py`
+clones from a plain `https://github.com/...` URL, and the token for clone and
+fix-PR push reaches git only through that one process's environment, via an
+inline credential helper (`agent/git_auth.py`). In docker mode, `.git` is also
+covered by an empty tmpfs inside the container. Platforms without a Docker daemon,
+Railway included, stay on `local` with the trusted-author rule.
+
+CI mode uses the default as well: the Actions runner is thrown away after
+each run, and a `pull_request` run from a fork gets no secrets.
 
 ---
 

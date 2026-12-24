@@ -13,6 +13,10 @@ def parse_pull_request_event(payload: dict) -> Optional[dict]:
     head = pr.get("head") or {}
     base = pr.get("base") or {}
 
+    # Read by service/jobs.py to decide whether this PR's code may be run
+    # (tests, eslint). A head repo of None means the fork was deleted:
+    # still not this repo's code.
+    head_repo = (head.get("repo") or {}).get("full_name")
     return {
         "pr_number": pr.get("number"),
         "head_sha": head.get("sha"),
@@ -20,6 +24,8 @@ def parse_pull_request_event(payload: dict) -> Optional[dict]:
         "head_branch": head.get("ref"),
         "base_branch": base.get("ref"),
         "repo_full_name": repo.get("full_name"),
+        "author_association": pr.get("author_association"),
+        "is_fork": head_repo != repo.get("full_name"),
     }
 
 

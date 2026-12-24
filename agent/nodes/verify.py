@@ -6,20 +6,23 @@ the state of the file it lands in. A file that already has a lint violation
 failing must not fail every patch in it -- only a violation or a failing
 test the patch introduces does. Each patch records which checks actually
 ran (`verify_ran`), so "verified" never silently means "nothing ran".
+
+Tests and eslint execute code from the repo under review, so they go through
+agent.sandbox, and are skipped (recorded in `verify_skipped`) when the PR's
+code may not be executed at all. ruff and flake8 only read files, so they
+run here, still with a scrubbed environment. flake8 gets --isolated, since
+a repo config's [flake8:local-plugins] would otherwise import PR code.
 """
 
 import glob
-import importlib.util
 import json
 import logging
 import os
 import re
-import shutil
-import subprocess
-import sys
 import tempfile
 from collections import Counter
 
+from agent import sandbox
 from agent.schemas import AgentState, Patch
 
 logger = logging.getLogger(__name__)
@@ -40,21 +43,21 @@ Violations = Counter
 
 
 def _run_capture(cmd: list[str], timeout: int, cwd: str | None = None) -> tuple[int | None, str]:
-    """(returncode, combined output); returncode None if it couldn't run."""
-    try:
-        result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, f"timed out after {timeout}s: {' '.join(cmd)}"
-    except OSError as exc:
-        return None, f"failed to run {' '.join(cmd)}: {exc}"
-    return result.returncode, result.stdout + ("\n" + result.stderr if result.stderr else "")
+    """A static tool that reads repo files but never runs them.
+    (returncode, combined output); returncode None if it couldn't run."""
+    return sandbox.run_local(cmd, timeout=timeout, cwd=cwd)
+
+
+def _run_repo_code(cmd: list[str], timeout: int, workspace: str, cwd: str | None = None) -> tuple[int | None, str]:
+    """A command that executes code from the repo under review."""
+    return sandbox.run(cmd, timeout=timeout, cwd=cwd, workspace=workspace)
 
 
 # --- lint -------------------------------------------------------------------
 
 
 def _lint_python(filepath: str) -> tuple[str | None, Violations | None, str]:
-    if shutil.which("ruff"):
+    if sandbox.has_tool_locally("ruff"):
         cmd = ["ruff", "check", "--select=E,F,S", "--output-format=json", "--no-cache", filepath]
         code, out = _run_capture(cmd, LINT_TIMEOUT_SECONDS)
         if code is None:
@@ -66,8 +69,11 @@ def _lint_python(filepath: str) -> tuple[str | None, Violations | None, str]:
             return "ruff", None, out.strip()[:2000]
         return "ruff", Counter((i.get("code"), i.get("message")) for i in items), ""
 
-    if shutil.which("flake8"):
-        code, out = _run_capture(["flake8", filepath], LINT_TIMEOUT_SECONDS)
+    if sandbox.has_tool_locally("flake8"):
+        # --isolated: ignore the repo's setup.cfg/tox.ini/.flake8. Their
+        # [flake8:local-plugins] section makes flake8 import modules from
+        # the checkout, which would run the PR's code here, unsandboxed.
+        code, out = _run_capture(["flake8", "--isolated", filepath], LINT_TIMEOUT_SECONDS)
         if code is None:
             return "flake8", None, out
         found = Counter(
@@ -78,10 +84,14 @@ def _lint_python(filepath: str) -> tuple[str | None, Violations | None, str]:
     return None, None, ""
 
 
-def _lint_js(filepath: str) -> tuple[str | None, Violations | None, str]:
-    if not shutil.which("npx"):
+def _lint_js(filepath: str, workspace: str) -> tuple[str | None, Violations | None, str]:
+    # eslint loads the repo's own config file, which is JavaScript: this
+    # runs repo code. In the container eslint is installed globally and
+    # there is no network for npx to fetch it with.
+    eslint = ["eslint"] if sandbox.isolated() else ["npx", "eslint"]
+    if not sandbox.has_tool(eslint[0]):
         return None, None, ""
-    code, out = _run_capture(["npx", "eslint", "--format", "json", filepath], LINT_TIMEOUT_SECONDS)
+    code, out = _run_repo_code(eslint + ["--format", "json", filepath], LINT_TIMEOUT_SECONDS, workspace)
     if code is None:
         return "eslint", None, out
     try:
@@ -95,21 +105,21 @@ def _lint_js(filepath: str) -> tuple[str | None, Violations | None, str]:
     return "eslint", found, ""
 
 
-def _lint(ext: str, filepath: str) -> tuple[str | None, Violations | None, str]:
+def _lint(ext: str, filepath: str, workspace: str) -> tuple[str | None, Violations | None, str]:
     if ext in PYTHON_EXTENSIONS:
         return _lint_python(filepath)
     if ext in JS_EXTENSIONS:
-        return _lint_js(filepath)
+        return _lint_js(filepath, workspace)
     return None, None, ""
 
 
-def _lint_content(full_path: str, ext: str, content: str) -> tuple[str | None, Violations | None, str]:
+def _lint_content(full_path: str, ext: str, content: str, workspace: str) -> tuple[str | None, Violations | None, str]:
     # Same directory as the real file, so the repo's lint config applies.
     fd, temp_path = tempfile.mkstemp(suffix=ext, dir=os.path.dirname(full_path) or ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
-        return _lint(ext, temp_path)
+        return _lint(ext, temp_path, workspace)
     finally:
         try:
             os.remove(temp_path)
@@ -118,17 +128,17 @@ def _lint_content(full_path: str, ext: str, content: str) -> tuple[str | None, V
 
 
 def _new_lint_violations(
-    full_path: str, ext: str, original: str, patched: str
+    full_path: str, ext: str, original: str, patched: str, workspace: str
 ) -> tuple[str | None, str | None]:
     """(tool that ran or None, error or None). An error means the patch
     introduced violations, or the linter couldn't give an answer."""
-    tool, before, err = _lint_content(full_path, ext, original)
+    tool, before, err = _lint_content(full_path, ext, original, workspace)
     if tool is None:
         return None, None
     if before is None:
         return tool, f"{tool} could not lint the original file: {err}"
 
-    _, after, err = _lint_content(full_path, ext, patched)
+    _, after, err = _lint_content(full_path, ext, patched, workspace)
     if after is None:
         return tool, f"{tool} could not lint the patched file: {err}"
 
@@ -155,22 +165,22 @@ def _related_python_tests(workspace: str, file: str) -> list[str]:
 
 
 def _pytest(workspace: str, test_files: list[str]) -> tuple[int | None, str]:
-    # sys.executable -m pytest, not a bare "pytest" resolved off PATH: on a
+    # `<interpreter> -m pytest`, not a bare "pytest" resolved off PATH: on a
     # machine with multiple projects' venvs, PATH can put an unrelated
-    # project's pytest.exe first. sys.executable pins it to this interpreter.
-    cmd = [sys.executable, "-m", "pytest", "--tb=short", "-q", "-rfE", "-p", "no:cacheprovider"]
+    # project's pytest.exe first. See sandbox.python().
+    cmd = sandbox.python() + ["-m", "pytest", "--tb=short", "-q", "-rfE", "-p", "no:cacheprovider"]
     # --timeout without pytest-timeout installed is a usage error that would
     # fail every run, so only pass it when the plugin is there.
-    if importlib.util.find_spec("pytest_timeout") is not None:
+    if sandbox.has_python_module("pytest_timeout"):
         cmd.append("--timeout=30")
-    return _run_capture(cmd + test_files, TEST_TIMEOUT_SECONDS, cwd=workspace)
+    return _run_repo_code(cmd + test_files, TEST_TIMEOUT_SECONDS, workspace, cwd=workspace)
 
 
 def _run_python_tests(
     workspace: str, file: str, full_path: str, original: str, patched: str
 ) -> tuple[str | None, str | None]:
     """(description of what ran or None, error or None)."""
-    if importlib.util.find_spec("pytest") is None:
+    if not sandbox.has_python_module("pytest"):
         return None, None
     test_files = _related_python_tests(workspace, file)
     if not test_files:
@@ -211,11 +221,11 @@ def _run_js_tests(
         return None, None
 
     cmd = ["npm", "test", "--", "--passWithNoTests"]
-    base_code, _ = _run_capture(cmd, TEST_TIMEOUT_SECONDS, cwd=workspace)
+    base_code, _ = _run_repo_code(cmd, TEST_TIMEOUT_SECONDS, workspace, cwd=workspace)
     try:
         with open(full_path, "w", encoding="utf-8") as f:
             f.write(patched)
-        code, out = _run_capture(cmd, TEST_TIMEOUT_SECONDS, cwd=workspace)
+        code, out = _run_repo_code(cmd, TEST_TIMEOUT_SECONDS, workspace, cwd=workspace)
     finally:
         _restore(full_path, original)
 
@@ -237,12 +247,17 @@ def _restore(full_path: str, original: str) -> None:
 # --- node -------------------------------------------------------------------
 
 
-def _verify_patch(patch: Patch, workspace: str) -> Patch:
+def _verify_patch(patch: Patch, workspace: str, may_execute: bool = True) -> Patch:
+    """`may_execute` False: run no check that executes the repo's code
+    (tests, eslint); each one skipped is recorded in `verify_skipped`."""
     full_path = os.path.join(workspace, patch.file)
     ext = os.path.splitext(patch.file)[1]
+    skipped: list[str] = []
 
     def failed(error: str, ran: list[str]) -> Patch:
-        return patch.model_copy(update={"verified": False, "verify_error": error, "verify_ran": ran})
+        return patch.model_copy(
+            update={"verified": False, "verify_error": error, "verify_ran": ran, "verify_skipped": skipped}
+        )
 
     try:
         with open(full_path, "r", encoding="utf-8") as f:
@@ -256,14 +271,23 @@ def _verify_patch(patch: Patch, workspace: str) -> Patch:
     patched = original.replace(patch.original_snippet, patch.fixed_snippet, 1)
     ran: list[str] = []
 
-    tool, lint_error = _new_lint_violations(full_path, ext, original, patched)
+    if ext in JS_EXTENSIONS and not may_execute:
+        tool, lint_error = None, None
+        if sandbox.has_tool("npx") or sandbox.has_tool("eslint"):
+            skipped.append("eslint")
+    else:
+        tool, lint_error = _new_lint_violations(full_path, ext, original, patched, workspace)
     if tool:
         ran.append(tool)
     if lint_error:
         return failed(f"lint failed: {lint_error}", ran)
 
     try:
-        if ext in PYTHON_EXTENSIONS:
+        if not may_execute:
+            tests, test_error = None, None
+            if ext in PYTHON_EXTENSIONS or ext in JS_EXTENSIONS:
+                skipped.append("tests")
+        elif ext in PYTHON_EXTENSIONS:
             tests, test_error = _run_python_tests(workspace, patch.file, full_path, original, patched)
         elif ext in JS_EXTENSIONS:
             tests, test_error = _run_js_tests(workspace, full_path, original, patched)
@@ -277,11 +301,19 @@ def _verify_patch(patch: Patch, workspace: str) -> Patch:
     if test_error:
         return failed(f"tests failed: {test_error}", ran)
 
-    return patch.model_copy(update={"verified": True, "verify_error": None, "verify_ran": ran})
+    return patch.model_copy(
+        update={"verified": True, "verify_error": None, "verify_ran": ran, "verify_skipped": skipped}
+    )
 
 
 def verify_node(state: AgentState) -> AgentState:
-    verified_patches = [_verify_patch(patch, state.workspace) for patch in state.patches]
+    may_execute = state.allow_code_execution and sandbox.can_execute()
+    if not may_execute:
+        logger.info(
+            "Not executing repo code for this PR (%s): tests and eslint are skipped",
+            "SANDBOX_MODE=off" if not sandbox.can_execute() else "untrusted author, no isolated sandbox",
+        )
+    verified_patches = [_verify_patch(patch, state.workspace, may_execute) for patch in state.patches]
 
     passed = sum(1 for p in verified_patches if p.verified)
     unchecked = sum(1 for p in verified_patches if p.verified and not p.verify_ran)
