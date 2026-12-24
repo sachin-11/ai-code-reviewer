@@ -46,11 +46,17 @@ def _fake_ruff(cmd):
     return _result(1 if items else 0, json.dumps(items))
 
 
-def _run(tmp_path, patch, pytest_rc=None, which=("ruff",)):
+@pytest.fixture(autouse=True)
+def _local_sandbox(monkeypatch):
+    monkeypatch.delenv("SANDBOX_MODE", raising=False)
+
+
+def _run(tmp_path, patch, pytest_rc=None, which=("ruff",), allow_code_execution=True):
     """Run verify with ruff faked; pytest_rc(content) -> (rc, output) fakes tests."""
     (tmp_path / "a.py").write_text(ORIGINAL, encoding="utf-8")
 
-    def run_side_effect(cmd, cwd=None, capture_output=True, text=True, timeout=None):
+    def run_side_effect(cmd, cwd=None, capture_output=True, text=True, timeout=None, env=None):
+        assert env is not None and "OPENAI_API_KEY" not in env, "child must get a scrubbed env"
         if cmd[0] == "ruff":
             return _fake_ruff(cmd)
         if cmd[1:3] == ["-m", "pytest"]:
@@ -59,9 +65,11 @@ def _run(tmp_path, patch, pytest_rc=None, which=("ruff",)):
             return _result(rc, out)
         raise AssertionError(f"unexpected command {cmd}")
 
-    with mock_patch("agent.nodes.verify.shutil.which", side_effect=lambda n: f"/fake/{n}" if n in which else None), \
-            mock_patch("agent.nodes.verify.subprocess.run", side_effect=run_side_effect):
-        state = verify_node(AgentState(patches=[patch], workspace=str(tmp_path)))
+    with mock_patch("agent.sandbox.shutil.which", side_effect=lambda n: f"/fake/{n}" if n in which else None), \
+            mock_patch("agent.sandbox.subprocess.run", side_effect=run_side_effect):
+        state = verify_node(AgentState(
+            patches=[patch], workspace=str(tmp_path), allow_code_execution=allow_code_execution,
+        ))
     assert (tmp_path / "a.py").read_text(encoding="utf-8") == ORIGINAL, "real file must be restored"
     return state.verified_patches[0]
 
@@ -160,14 +168,37 @@ def test_related_tests_skip_vendored_dirs(tmp_path):
 def test_timeout_flag_only_passed_when_plugin_installed(tmp_path):
     seen = []
 
-    def fake_run(cmd, timeout, cwd=None):
+    def fake_run(cmd, timeout, workspace, cwd=None):
         seen.append(cmd)
         return 0, ""
 
-    with mock_patch("agent.nodes.verify._run_capture", side_effect=fake_run), \
-            mock_patch("agent.nodes.verify.importlib.util.find_spec", return_value=None):
+    with mock_patch("agent.nodes.verify._run_repo_code", side_effect=fake_run), \
+            mock_patch("agent.sandbox.importlib.util.find_spec", return_value=None):
         verify._pytest(str(tmp_path), ["tests/test_a.py"])
     assert not any(arg.startswith("--timeout") for arg in seen[0])
+
+
+def test_untrusted_pr_skips_tests_but_still_lints(tmp_path):
+    (tmp_path / "test_a.py").write_text("", encoding="utf-8")
+
+    def tests(content):
+        raise AssertionError("tests must not run for a PR whose code may not be executed")
+
+    result = _run(tmp_path, _patch(), tests, allow_code_execution=False)
+    assert result.verified is True
+    assert result.verify_ran == ["ruff"]
+    assert result.verify_skipped == ["tests"]
+
+
+def test_sandbox_off_skips_tests(tmp_path, monkeypatch):
+    monkeypatch.setenv("SANDBOX_MODE", "off")
+    (tmp_path / "test_a.py").write_text("", encoding="utf-8")
+
+    def tests(content):
+        raise AssertionError("SANDBOX_MODE=off must never run repo code")
+
+    result = _run(tmp_path, _patch(), tests)
+    assert result.verify_skipped == ["tests"]
 
 
 def test_snippet_missing_fails_without_running_anything(tmp_path):

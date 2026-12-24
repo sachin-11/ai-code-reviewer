@@ -2,12 +2,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from agent import github_client, pinecone_store
+from agent import github_client, pinecone_store, sandbox
 
 CODE_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
@@ -63,30 +62,30 @@ def read_file(path: str, workspace: str) -> str:
     return github_client.fetch_file_content(path, workspace)
 
 
-def run_tests(file: str, workspace: str) -> dict:
+def run_tests(file: str, workspace: str, allow_code_execution: bool = True) -> dict:
+    # pytest imports the PR's conftest.py and tests: this runs the PR
+    # author's code, so it goes through agent.sandbox (see there).
+    if not allow_code_execution or not sandbox.can_execute():
+        return {
+            "ran": False,
+            "passed": None,
+            "output": "test execution is disabled for this pull request; judge from the code instead",
+        }
+    if not sandbox.has_python_module("pytest"):
+        return {"ran": False, "passed": None, "output": "pytest not available"}
+
     full_path = os.path.join(workspace, file)
     target = file if os.path.isfile(full_path) else "."
-
-    try:
-        # sys.executable -m pytest, not a bare "pytest" resolved off PATH:
-        # see the matching comment in agent/nodes/verify.py.
-        result = subprocess.run(
-            [sys.executable, "-m", "pytest", target, "--tb=short", "-q"],
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-            timeout=TEST_TIMEOUT_SECONDS,
-        )
-    except FileNotFoundError:
-        return {"ran": False, "passed": None, "output": "pytest not available"}
-    except subprocess.TimeoutExpired:
-        return {"ran": True, "passed": False, "output": f"timed out after {TEST_TIMEOUT_SECONDS}s"}
-
-    return {
-        "ran": True,
-        "passed": result.returncode == 0,
-        "output": (result.stdout + result.stderr).strip()[:2000],
-    }
+    # Relative target on purpose: it is the same path inside the container.
+    code, output = sandbox.run(
+        sandbox.python() + ["-m", "pytest", target.replace(os.sep, "/"), "--tb=short", "-q", "-p", "no:cacheprovider"],
+        timeout=TEST_TIMEOUT_SECONDS,
+        cwd=workspace,
+        workspace=workspace,
+    )
+    if code is None:
+        return {"ran": True, "passed": False, "output": output.strip()[:2000]}
+    return {"ran": True, "passed": code == 0, "output": output.strip()[:2000]}
 
 
 def search_similar_bugs(description: str) -> list[dict]:
@@ -358,11 +357,17 @@ TOOL_SCHEMAS = [
 ]
 
 
-def build_tool_dispatch(workspace: str, pr_number: int, author_notes: dict, repo_full_name: str) -> dict:
+def build_tool_dispatch(
+    workspace: str,
+    pr_number: int,
+    author_notes: dict,
+    repo_full_name: str,
+    allow_code_execution: bool = True,
+) -> dict:
     return {
         "search_codebase": lambda query: search_codebase(query, workspace),
         "read_file": lambda path: read_file(path, workspace),
-        "run_tests": lambda file: run_tests(file, workspace),
+        "run_tests": lambda file: run_tests(file, workspace, allow_code_execution),
         "search_similar_bugs": lambda description: search_similar_bugs(description),
         "web_search": lambda query: web_search(query),
         "check_bug_history": lambda file: check_bug_history(file, workspace),

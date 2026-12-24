@@ -22,7 +22,39 @@ def test_pull_request_opened_parsed():
         "head_branch": "feature-x",
         "base_branch": "main",
         "repo_full_name": "org/repo",
+        "author_association": None,
+        "is_fork": True,
     }
+
+
+def test_pull_request_from_a_branch_of_the_repo_is_not_a_fork():
+    payload = {
+        "action": "synchronize",
+        "pull_request": {
+            "number": 1,
+            "author_association": "MEMBER",
+            "head": {"sha": "h", "ref": "f", "repo": {"full_name": "org/repo"}},
+            "base": {"sha": "b", "ref": "main", "repo": {"full_name": "org/repo"}},
+        },
+        "repository": {"full_name": "org/repo"},
+    }
+    event = parse_pull_request_event(payload)
+    assert event["is_fork"] is False
+    assert event["author_association"] == "MEMBER"
+
+
+def test_pull_request_from_a_fork_is_a_fork():
+    payload = {
+        "action": "opened",
+        "pull_request": {
+            "number": 1,
+            "author_association": "CONTRIBUTOR",
+            "head": {"sha": "h", "ref": "f", "repo": {"full_name": "stranger/repo"}},
+            "base": {"sha": "b", "ref": "main", "repo": {"full_name": "org/repo"}},
+        },
+        "repository": {"full_name": "org/repo"},
+    }
+    assert parse_pull_request_event(payload)["is_fork"] is True
 
 
 def test_pull_request_unhandled_action_ignored():

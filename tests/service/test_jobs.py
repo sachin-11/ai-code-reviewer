@@ -1,3 +1,4 @@
+import pytest
 import os
 from unittest.mock import MagicMock
 from unittest.mock import patch as mock_patch
@@ -233,3 +234,43 @@ def test_record_review_history_passes_new_fields_through():
     assert kwargs["hit_max_iterations"] is True
     assert kwargs["hit_cost_cap"] is False
     assert kwargs["node_latencies"] == {"fetch": 2.0}
+
+
+@pytest.mark.parametrize(
+    "mode, payload, expected",
+    [
+        # local mode: only a same-repo branch by someone with write access
+        ("local", {"is_fork": False, "author_association": "MEMBER"}, True),
+        ("local", {"is_fork": False, "author_association": "COLLABORATOR"}, True),
+        ("local", {"is_fork": True, "author_association": "OWNER"}, False),
+        ("local", {"is_fork": False, "author_association": "CONTRIBUTOR"}, False),
+        ("local", {"is_fork": False, "author_association": "FIRST_TIME_CONTRIBUTOR"}, False),
+        ("local", {}, False),  # queued before these fields existed
+        # docker mode: isolated, so anyone
+        ("docker", {"is_fork": True, "author_association": "NONE"}, True),
+        # off: never
+        ("off", {"is_fork": False, "author_association": "OWNER"}, False),
+    ],
+)
+def test_may_execute_pr_code_policy(monkeypatch, mode, payload, expected):
+    monkeypatch.setenv("SANDBOX_MODE", mode)
+    assert jobs._may_execute_pr_code(payload) is expected
+
+
+def test_handle_review_pr_passes_the_trust_decision_to_the_graph(monkeypatch):
+    monkeypatch.setenv("SANDBOX_MODE", "local")
+    payload = {
+        "pr_number": 12, "head_sha": "h", "base_sha": "b", "head_branch": "f",
+        "base_branch": "main", "repo_full_name": "org/repo",
+        "is_fork": True, "author_association": "NONE",
+    }
+    with mock_patch("service.jobs.clone_workspace", return_value="/tmp/ws"), \
+            mock_patch("service.jobs.cleanup_workspace"), \
+            mock_patch("service.jobs._daily_cost_cap_exceeded", return_value=False), \
+            mock_patch("service.jobs._record_review_history", return_value=None), \
+            mock_patch("service.jobs.build_graph") as build_graph:
+        build_graph.return_value.invoke.return_value = {"diff": "", "issues": []}
+        jobs.handle_review_pr(payload)
+
+    state = build_graph.return_value.invoke.call_args[0][0]
+    assert state.allow_code_execution is False

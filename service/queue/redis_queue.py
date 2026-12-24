@@ -2,8 +2,10 @@ from redis import Redis
 from rq import Queue
 
 from service.jobs import dispatch_job
+from service.queue.base import DELIVERY_TTL_SECONDS
 
 DEFAULT_QUEUE_NAME = "ai-review"
+DELIVERY_KEY_PREFIX = "ai-review:delivery:"
 
 # Generous ceiling so a real review (repo clone + up to 8 agentic
 # tool-calling iterations + verify) isn't killed early on a large diff,
@@ -40,3 +42,13 @@ class RedisJobQueue:
             payload,
             job_timeout=JOB_TIMEOUT_SECONDS,
         )
+
+    def claim_delivery(self, delivery_id: str) -> bool:
+        # SET NX is atomic, so two API replicas receiving the same delivery
+        # at once still agree on exactly one winner.
+        return bool(
+            self._redis.set(DELIVERY_KEY_PREFIX + delivery_id, "1", nx=True, ex=DELIVERY_TTL_SECONDS)
+        )
+
+    def release_delivery(self, delivery_id: str) -> None:
+        self._redis.delete(DELIVERY_KEY_PREFIX + delivery_id)

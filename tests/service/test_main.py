@@ -35,18 +35,17 @@ def _sign(body: bytes) -> str:
     return "sha256=" + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
 
 
-def _post(client, event_type: str, payload: dict, signature: str | None = None):
+def _post(client, event_type: str, payload: dict, signature: str | None = None, delivery: str | None = None):
     body = json.dumps(payload).encode()
     sig = signature if signature is not None else _sign(body)
-    return client.post(
-        "/webhook/github",
-        content=body,
-        headers={
-            "X-Hub-Signature-256": sig,
-            "X-GitHub-Event": event_type,
-            "Content-Type": "application/json",
-        },
-    )
+    headers = {
+        "X-Hub-Signature-256": sig,
+        "X-GitHub-Event": event_type,
+        "Content-Type": "application/json",
+    }
+    if delivery:
+        headers["X-GitHub-Delivery"] = delivery
+    return client.post("/webhook/github", content=body, headers=headers)
 
 
 def test_health_check(client):
@@ -157,3 +156,53 @@ def test_missing_server_secret_returns_500(client, monkeypatch):
     }
     r = _post(client, "pull_request", payload)
     assert r.status_code == 500
+
+
+_PR_OPENED = {
+    "action": "opened",
+    "pull_request": {
+        "number": 7,
+        "head": {"sha": "abc123", "ref": "feature"},
+        "base": {"sha": "def456", "ref": "main"},
+    },
+    "repository": {"full_name": "org/repo"},
+}
+
+
+def _queue():
+    from service.webhooks import router as router_module
+
+    return router_module.get_job_queue()
+
+
+def test_redelivered_webhook_is_queued_once(client):
+    first = _post(client, "pull_request", _PR_OPENED, delivery="d-1")
+    again = _post(client, "pull_request", _PR_OPENED, delivery="d-1")
+
+    assert first.json() == {"status": "queued", "job": "review_pr"}
+    assert again.status_code == 200
+    assert again.json() == {"status": "duplicate", "job": "review_pr"}
+    assert len(_queue().jobs) == 1
+
+
+def test_distinct_deliveries_are_each_queued(client):
+    _post(client, "pull_request", _PR_OPENED, delivery="d-1")
+    _post(client, "pull_request", _PR_OPENED, delivery="d-2")
+    assert len(_queue().jobs) == 2
+
+
+def test_failed_enqueue_hides_the_error_and_lets_the_retry_through(client, monkeypatch):
+    queue = _queue()
+    real_enqueue = queue.enqueue
+
+    def broken(job_type, payload):
+        raise ConnectionError("redis://:hunter2@redis:6379 refused")
+
+    monkeypatch.setattr(queue, "enqueue", broken)
+    r = _post(client, "pull_request", _PR_OPENED, delivery="d-9")
+    assert r.status_code == 503
+    assert "hunter2" not in r.text
+
+    monkeypatch.setattr(queue, "enqueue", real_enqueue)
+    retry = _post(client, "pull_request", _PR_OPENED, delivery="d-9")
+    assert retry.json() == {"status": "queued", "job": "review_pr"}

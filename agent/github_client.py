@@ -434,7 +434,12 @@ def _fix_list(patches: list[Patch]) -> str:
     """One line per fix, saying what actually checked it."""
     lines = []
     for p in patches:
-        checked = ", ".join(p.verify_ran) if p.verify_ran else "no linter or tests were available"
+        if p.verify_ran:
+            checked = ", ".join(p.verify_ran)
+        else:
+            checked = "nothing" if p.verify_skipped else "no linter or tests were available"
+        if p.verify_skipped:
+            checked += f"; not run for this PR's code: {', '.join(p.verify_skipped)}"
         lines.append(f"- `{p.file}`: {p.issue.title} (checked by: {checked})")
     return "\n".join(lines)
 
