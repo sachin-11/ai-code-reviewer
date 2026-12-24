@@ -186,7 +186,12 @@ def _run_docker(cmd: list[str], *, timeout: int, cwd: str | None, workspace: str
         )
     except subprocess.TimeoutExpired:
         # Killing the CLI leaves the container running: remove it explicitly.
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, env=scrubbed_env())
+        # Best effort: a hung or missing daemon must fail this check, not
+        # raise out of verify and take the whole review down with it.
+        try:
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30, env=scrubbed_env())
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.error("Could not remove timed-out sandbox container %s: %s", name, exc)
         return None, f"timed out after {timeout}s: {' '.join(cmd)}"
     except OSError as exc:
         return None, f"docker sandbox unavailable: {exc}"

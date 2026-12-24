@@ -224,3 +224,17 @@ def test_real_ruff_judges_only_new_violations(tmp_path, monkeypatch):
     assert good.verify_ran == ["ruff"]
     assert bad.verified is False
     assert "S307" in bad.verify_error
+
+
+def test_flake8_ignores_repo_config_so_local_plugins_cannot_load(tmp_path):
+    seen = []
+
+    def fake_run(cmd, timeout, cwd=None):
+        seen.append(cmd)
+        return 0, ""
+
+    with mock_patch("agent.sandbox.shutil.which", side_effect=lambda n: "/fake/flake8" if n == "flake8" else None), \
+            mock_patch("agent.nodes.verify._run_capture", side_effect=fake_run):
+        tool, _, _ = verify._lint_python(str(tmp_path / "a.py"))
+    assert tool == "flake8"
+    assert "--isolated" in seen[0]

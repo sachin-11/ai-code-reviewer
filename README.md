@@ -224,7 +224,9 @@ key (which can act on *every* installation, not just this repo) and
 When a check is skipped, the patch records it in `verify_skipped`, and the
 fix PR says "not run for this PR's code: tests". It never claims a check ran
 when it didn't. ruff and flake8 only read files, so they always run locally,
-also with a scrubbed environment.
+also with a scrubbed environment. flake8 runs with `--isolated`: a repo's
+`[flake8:local-plugins]` config would otherwise make it import the PR's own
+modules.
 
 Enabling docker mode:
 

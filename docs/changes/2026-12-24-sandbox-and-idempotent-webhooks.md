@@ -1,7 +1,7 @@
 # Sandboxed PR code + idempotent webhooks
 
 **Date:** 2026-12-24
-**Status:** implemented, not yet merged or deployed
+**Status:** in review ([PR #16](https://github.com/sachin-11/ai-code-reviewer/pull/16)), not yet merged or deployed
 **Areas:** `agent/` (verify, tools), `service/` (webhook, queue, jobs)
 
 Is change me teen production issues fix hue:
@@ -55,6 +55,7 @@ Kuch design decisions:
 - **`local` mode isolation nahi hai, sirf defense in depth hai.** Child process ke paas network aur worker user ki files ki access rehti hai. Isliye hosted mode me untrusted authors ka code `local` me nahi chalta.
 - **Trust rule ke liye info webhook se aati hai.** `author_association` aur `is_fork` webhook payload se nikalte hain (`service/webhooks/events.py`). Agar ye fields missing hon (jaise purana queued job), to PR untrusted maana jaata hai.
 - **ruff aur flake8 hamesha local chalte hain.** Ye files sirf padhte hain, execute nahi karte. Phir bhi scrubbed env ke saath chalte hain.
+- **flake8 `--isolated` ke saath chalta hai.** Repo ke `setup.cfg`, `tox.ini` ya `.flake8` me `[flake8:local-plugins]` section ho, to flake8 PR ka Python module import karke chala deta. `--isolated` repo ke config files ignore karta hai. Ye gap PR #16 pe khud AI reviewer ne pakda tha.
 - **Skip hua check chupaaya nahi jaata.** `Patch.verify_skipped` me record hota hai, aur fix PR me dikhta hai: *"checked by: ruff; not run for this PR's code: tests"*.
 - **Docker exit code 125** ka matlab hai container start hi nahi hua (image ya daemon missing). Ise test failure nahi, "could not run" maana jaata hai.
 
@@ -159,6 +160,23 @@ Kuch bhi set karna zaroori nahi. Bina kuch set kiye `local` mode chalega.
   ```
   Verify ne sahi patch (`if n else 0`) pass kiya aur todne wala patch reject kiya ("newly failing: test_calc.py::test_avg").
 - **Real Redis pe check:** `claim_delivery` pehli baar `True`, dobara `False`, TTL 86400, aur release ke baad phir `True`.
+
+---
+
+## AI review on PR #16
+
+Is PR pe project ke apne AI reviewer ne 2 findings diye. Dono sahi the aur fix kiye:
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High · security | flake8 `[flake8:local-plugins]` se PR ka code worker pe, sandbox ke bahar chala sakta tha | `flake8 --isolated` |
+| Low · bug | Timeout ke baad `docker rm -f` fail ho to exception poore review ko gira deta | Cleanup try/except me, error log hota hai |
+
+Real flake8 7 se check kiya: repo me `setup.cfg` ke `[flake8:local-plugins]` se ek plugin
+register kiya jo load hote hi `PWNED` file banata hai. Bina `--isolated` ke file ban gayi,
+`--isolated` ke saath nahi bani.
+
+Interview ke liye achha example hai: reviewer ne apne hi sandbox change me security gap pakda.
 
 ---
 

@@ -10,7 +10,8 @@ ran (`verify_ran`), so "verified" never silently means "nothing ran".
 Tests and eslint execute code from the repo under review, so they go through
 agent.sandbox, and are skipped (recorded in `verify_skipped`) when the PR's
 code may not be executed at all. ruff and flake8 only read files, so they
-run here, still with a scrubbed environment.
+run here, still with a scrubbed environment. flake8 gets --isolated, since
+a repo config's [flake8:local-plugins] would otherwise import PR code.
 """
 
 import glob
@@ -69,7 +70,10 @@ def _lint_python(filepath: str) -> tuple[str | None, Violations | None, str]:
         return "ruff", Counter((i.get("code"), i.get("message")) for i in items), ""
 
     if sandbox.has_tool_locally("flake8"):
-        code, out = _run_capture(["flake8", filepath], LINT_TIMEOUT_SECONDS)
+        # --isolated: ignore the repo's setup.cfg/tox.ini/.flake8. Their
+        # [flake8:local-plugins] section makes flake8 import modules from
+        # the checkout, which would run the PR's code here, unsandboxed.
+        code, out = _run_capture(["flake8", "--isolated", filepath], LINT_TIMEOUT_SECONDS)
         if code is None:
             return "flake8", None, out
         found = Counter(

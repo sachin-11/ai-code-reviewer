@@ -126,3 +126,16 @@ def test_run_tests_tool_goes_through_the_sandbox(tmp_path):
         result = agent_tools.run_tests("missing.py", str(tmp_path))
     assert result == {"ran": True, "passed": True, "output": "1 passed"}
     assert run.call_args.kwargs["workspace"] == str(tmp_path)
+
+
+def test_docker_timeout_survives_a_failing_cleanup(monkeypatch, tmp_path):
+    monkeypatch.setenv("SANDBOX_MODE", "docker")
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            raise subprocess.TimeoutExpired(cmd, 5)
+        raise subprocess.TimeoutExpired(cmd, 30)  # daemon hung on `docker rm -f` too
+
+    with mock_patch("agent.sandbox.subprocess.run", side_effect=fake_run):
+        code, out = sandbox.run(["python"], timeout=5, cwd=str(tmp_path), workspace=str(tmp_path))
+    assert code is None and "timed out" in out

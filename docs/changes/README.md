@@ -6,4 +6,4 @@ testing kaise hui, deploy notes, aur interview angle.
 
 | Date | Change | Status |
 |---|---|---|
-| 2026-12-24 | [Sandboxed PR code + idempotent webhooks](2026-12-24-sandbox-and-idempotent-webhooks.md) | implemented, not merged |
+| 2026-12-24 | [Sandboxed PR code + idempotent webhooks](2026-12-24-sandbox-and-idempotent-webhooks.md) | in review (PR #16) |
