@@ -168,6 +168,9 @@ def docker_command(cmd: list[str], *, name: str, cwd: str | None, workspace: str
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-e", "CI=true",
         "-v", f"{os.path.abspath(workspace)}:{CONTAINER_WORKSPACE}:ro",
+        # The clone's .git/config holds the token-bearing remote URL
+        # (service/workspace.py): hide .git from PR code entirely.
+        "--tmpfs", f"{CONTAINER_WORKSPACE}/.git:ro,size=1k",
         "-w", _to_container(cwd, workspace) if cwd else CONTAINER_WORKSPACE,
         image,
         *[_to_container(part, workspace) for part in cmd],
