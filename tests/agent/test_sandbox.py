@@ -139,3 +139,11 @@ def test_docker_timeout_survives_a_failing_cleanup(monkeypatch, tmp_path):
     with mock_patch("agent.sandbox.subprocess.run", side_effect=fake_run):
         code, out = sandbox.run(["python"], timeout=5, cwd=str(tmp_path), workspace=str(tmp_path))
     assert code is None and "timed out" in out
+
+
+def test_docker_hides_the_checkouts_git_dir(tmp_path):
+    ws = str(tmp_path)
+    assert "/workspace/.git:ro,size=1k" not in sandbox.docker_command(["python"], name="s", cwd=ws, workspace=ws)
+    (tmp_path / ".git").mkdir()
+    cmd = sandbox.docker_command(["python"], name="s", cwd=ws, workspace=ws)
+    assert cmd[cmd.index("/workspace/.git:ro,size=1k") - 1] == "--tmpfs"

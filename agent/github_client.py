@@ -10,6 +10,7 @@ from github import Auth, Github, GithubIntegration
 from github.Repository import Repository
 
 from agent.fingerprint import fingerprint as compute_fingerprint
+from agent.git_auth import git_auth
 from agent.schemas import Issue, Patch, Severity
 
 logger = logging.getLogger(__name__)
@@ -398,13 +399,24 @@ def raise_fix_pr(
     if not applied:
         return None
 
+    # The hosted service clones without saving a token (agent/git_auth.py),
+    # so the push brings its own. In CI the checkout's saved header already
+    # authenticates and this token is never asked for.
+    try:
+        push_token = get_git_auth_token(os.environ.get("REPO_FULL_NAME", ""))
+    except Exception as exc:  # noqa: BLE001 -- push anyway; the remote may not need it
+        logger.error("Could not get a git token for pushing %s: %s", branch_name, exc)
+        push_token = None
+    auth_args, auth_env = git_auth(push_token)
+
     try:
         subprocess.run(
-            ["git", "push", "origin", branch_name],
+            ["git", *auth_args, "push", "origin", branch_name],
             cwd=workspace,
             check=True,
             capture_output=True,
             text=True,
+            env=auth_env,
         )
     except subprocess.CalledProcessError as exc:
         logger.error("Failed to push branch %s: %s", branch_name, exc.stderr)

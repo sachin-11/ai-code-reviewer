@@ -153,6 +153,14 @@ def _container_user() -> str:
 
 def docker_command(cmd: list[str], *, name: str, cwd: str | None, workspace: str) -> list[str]:
     image = os.environ.get("SANDBOX_IMAGE", DEFAULT_IMAGE)
+    # Cover .git with an empty tmpfs: a checkout's git config can hold
+    # credentials (actions/checkout saves its token there), and nothing a
+    # check runs needs git history.
+    hide_git = (
+        ["--tmpfs", f"{CONTAINER_WORKSPACE}/.git:ro,size=1k"]
+        if os.path.isdir(os.path.join(workspace, ".git"))
+        else []
+    )
     return [
         "docker", "run", "--rm", "--name", name,
         "--network", "none",
@@ -168,6 +176,7 @@ def docker_command(cmd: list[str], *, name: str, cwd: str | None, workspace: str
         "-e", "PYTHONDONTWRITEBYTECODE=1",
         "-e", "CI=true",
         "-v", f"{os.path.abspath(workspace)}:{CONTAINER_WORKSPACE}:ro",
+        *hide_git,
         "-w", _to_container(cwd, workspace) if cwd else CONTAINER_WORKSPACE,
         image,
         *[_to_container(part, workspace) for part in cmd],

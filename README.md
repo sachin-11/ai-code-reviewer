@@ -239,7 +239,13 @@ The worker needs a Docker daemon. If the worker itself runs in a container
 and reaches the host's daemon through `/var/run/docker.sock`, the checkout
 must live at the same path on the host and in the worker (for example, set
 `TMPDIR=/srv/ai-review` and mount `/srv/ai-review:/srv/ai-review`), because
-bind-mount paths are resolved on the host. Platforms without a Docker daemon,
+bind-mount paths are resolved on the host.
+
+The checkout itself holds no credential either: `service/workspace.py`
+clones from a plain `https://github.com/...` URL, and the token for clone and
+fix-PR push reaches git only through that one process's environment, via an
+inline credential helper (`agent/git_auth.py`). In docker mode, `.git` is also
+covered by an empty tmpfs inside the container. Platforms without a Docker daemon,
 Railway included, stay on `local` with the trusted-author rule.
 
 CI mode uses the default as well: the Actions runner is thrown away after

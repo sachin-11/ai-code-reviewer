@@ -118,13 +118,15 @@ Exception me Redis URL ho sakta tha, password ke saath. Ab response sirf
 
 | File | Change |
 |---|---|
-| `agent/sandbox.py` | **Naya.** Modes, scrubbed env, docker command, path mapping, timeout cleanup |
+| `agent/sandbox.py` | **Naya.** Modes, scrubbed env, docker command, path mapping, timeout cleanup, `.git` hidden |
+| `agent/git_auth.py` | **Naya.** Token sirf git process ke env me, credential helper ke through |
+| `service/workspace.py` | Clone URL me token nahi |
 | `sandbox/Dockerfile` | **Naya.** Sandbox image: python 3.12 + pytest + pytest-timeout + node + eslint 9 |
 | `agent/nodes/verify.py` | pytest, eslint aur npm sandbox se chalte hain. `may_execute` flag aur `verify_skipped` |
 | `agent/tools/agent_tools.py` | `run_tests` sandbox se chalta hai aur `allow_code_execution` maanta hai |
 | `agent/nodes/agentic_analyze.py` | Trust flag tool dispatch tak pahunchata hai |
 | `agent/schemas.py` | `Patch.verify_skipped`, `AgentState.allow_code_execution` |
-| `agent/github_client.py` | Fix PR body me skipped checks dikhte hain |
+| `agent/github_client.py` | Fix PR body me skipped checks dikhte hain. Push `git_auth` se token leta hai |
 | `service/webhooks/events.py` | `author_association`, `is_fork` |
 | `service/jobs.py` | `_may_execute_pr_code` trust policy |
 | `service/webhooks/router.py` | Delivery dedupe, 503 leak fix |
@@ -165,12 +167,23 @@ Kuch bhi set karna zaroori nahi. Bina kuch set kiye `local` mode chalega.
 
 ## AI review on PR #16
 
-Is PR pe project ke apne AI reviewer ne 2 findings diye. Dono sahi the aur fix kiye:
+Is PR pe project ke apne AI reviewer ne 3 findings diye. Teeno sahi the aur fix kiye.
+Pehle do GitHub Actions (CI mode) ke review se aaye, teesra Railway pe chal rahi hosted
+service (`ai-code-reviewer-sachin[bot]`) se.
 
 | Severity | Finding | Fix |
 |---|---|---|
 | High · security | flake8 `[flake8:local-plugins]` se PR ka code worker pe, sandbox ke bahar chala sakta tha | `flake8 --isolated` |
 | Low · bug | Timeout ke baad `docker rm -f` fail ho to exception poore review ko gira deta | Cleanup try/except me, error log hota hai |
+| High · security | Clone URL me token tha (`x-access-token:<token>@github.com`), git use `.git/config` me save karta hai, aur sandbox poora workspace mount karta tha. PR ka test token padh ke output me print kar sakta tha, jo `run_tests` se LLM tak jaata | Neeche dekho |
+
+**Token fix ke do hisse hain:**
+- **`agent/git_auth.py` (naya):** clone aur fix-PR push me token ab sirf us ek git process ke env (`AI_REVIEW_GIT_TOKEN`) me jaata hai. Ek inline credential helper use git ko deta hai. URL, command line aur disk pe token kahin nahi hota. GitHub Actions me `actions/checkout` ka saved header pehle hi auth kar deta hai, to helper chalta hi nahi aur duplicate `Authorization` header ka risk nahi.
+- **Docker sandbox me `/workspace/.git` ke upar khaali tmpfs.** Ye defense in depth hai, kyunki CI checkout ki `.git/config` me bhi token hota hai.
+
+Real checks: is repo ka asli clone kiya, `.git/config` me sirf `https://github.com/sachin-11/ai-code-reviewer.git` tha. Container ke andar `/workspace/.git` khaali tha, aur planted `extraheader` secret nahi dikha. Helper ka output real `git credential fill` se test hota hai.
+
+**Abhi verify nahi hua:** hosted service ka asli fix-PR push naye helper ke saath. Ye tab confirm hoga jab deploy ke baad hosted service pehla fix PR kholegi.
 
 Real flake8 7 se check kiya: repo me `setup.cfg` ke `[flake8:local-plugins]` se ek plugin
 register kiya jo load hote hi `PWNED` file banata hai. Bina `--isolated` ke file ban gayi,
