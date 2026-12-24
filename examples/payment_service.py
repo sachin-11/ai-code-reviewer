@@ -65,6 +65,10 @@ def refund(payment_id: int, amount: float) -> dict:
     payment = get_payment(payment_id)
     if payment is None:
         raise ValueError(f"no payment {payment_id}")
+    if payment["status"] == "refunded":
+        raise ValueError(f"payment {payment_id} already refunded")
+    if amount <= 0 or amount > payment["amount"]:
+        raise ValueError(f"invalid refund amount {amount} for payment {payment_id}")
 
     with _db() as conn:
         conn.execute(
