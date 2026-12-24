@@ -94,7 +94,10 @@ sequenceDiagram
 - **LLM-as-judge eval** — offline (`eval/run_offline_eval.py`, a golden dataset with known expected issues, weekly + on-demand CI) and online (a sampled fraction of real production reviews, judged for plausibility with no ground truth needed) — both use the same judge (`eval/judge.py`).
 - **LangSmith tracing** — optional; when `LANGCHAIN_TRACING_V2=true` is set, every OpenAI call and every graph node is traced, and the trace URL is stored per review.
 - **Structured logging** — every node and the worker/web service use Python's `logging` (not `print()`), configured once via `agent/logging_config.py` (`LOG_LEVEL`, default `INFO`) so operational messages carry a real level and are actually emitted (without a configured handler, `INFO`-level records are silently dropped) -- errors are distinguishable from routine progress in the hosted deployment's log stream.
-- **Dashboard** (`dashboard/`) — Next.js app: repo selector, review history table, cost/latency/false-positive/eval-quality stat tiles, per-review node-latency breakdown on hover.
+- **Dashboard** (`dashboard/`) — Next.js app with three views:
+  - **Overview** (`/?repo=`): cost, latency, false-positive and live-accuracy tiles, the latest benchmark recall, and the review history with a per-PR accuracy column.
+  - **Review detail** (`/reviews/<id>`): every finding with its severity, `file:line` link, description, suggested fix, model confidence and the LLM judge's verdict and reason, plus where the time went per pipeline node.
+  - **Benchmark** (`/benchmark`): golden-dataset recall and false-positive rate, each case's planted bugs marked caught or missed, extra findings marked valid or false positive, and the run history.
 
 ---
 
@@ -258,6 +261,8 @@ each run, and a `pull_request` run from a fork gets no secrets.
 ```bash
 pytest tests/ -q                    # unit + integration (real Postgres via TEST_DATABASE_URL)
 python -m eval.run_offline_eval     # golden-dataset recall / false-positive rate, gated in CI
+python -m eval.run_offline_eval --save          # also store the run for the dashboard's Benchmark page (needs DATABASE_URL)
+python -m eval.backfill_online_eval --repo o/r  # LLM-judge past reviews the worker didn't sample
 ```
 
 `tests.yml` runs on every push/PR against a real Postgres service container.

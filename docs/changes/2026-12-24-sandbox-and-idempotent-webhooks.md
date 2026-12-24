@@ -1,7 +1,7 @@
 # Sandboxed PR code + idempotent webhooks
 
 **Date:** 2026-12-24
-**Status:** in review ([PR #16](https://github.com/sachin-11/ai-code-reviewer/pull/16)), not yet merged or deployed
+**Status:** merged ([PR #16](https://github.com/sachin-11/ai-code-reviewer/pull/16)), 2026-12-24
 **Areas:** `agent/` (verify, tools), `service/` (webhook, queue, jobs)
 
 Is change me teen production issues fix hue:

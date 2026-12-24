@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { RepoSelector } from "./RepoSelector";
 
@@ -33,7 +34,12 @@ export function HeaderBar({ repos }: { repos: string[] }) {
             <p className="text-xs text-ink-muted">{repo || "Automated pull request review"}</p>
           </div>
         </div>
-        <RepoSelector repos={repos} initialRepo={repo} />
+        <div className="flex items-center gap-4">
+          <Link href={repo ? `/benchmark?repo=${encodeURIComponent(repo)}` : "/benchmark"} className="text-sm font-semibold text-ink-secondary hover:text-series-1">
+            Benchmark
+          </Link>
+          <RepoSelector repos={repos} initialRepo={repo} />
+        </div>
       </div>
     </header>
   );

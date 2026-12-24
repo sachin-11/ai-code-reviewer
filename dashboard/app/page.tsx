@@ -1,7 +1,9 @@
+import Link from "next/link";
 import {
   getCostSummary,
   getEvalSummary,
   getLatencySummary,
+  getOfflineEvalRuns,
   getReviewHistory,
   getReviewStats,
 } from "@/lib/api";
@@ -94,15 +96,17 @@ export default async function DashboardPage({
   let cost: Awaited<ReturnType<typeof getCostSummary>> | undefined;
   let evalSummary: Awaited<ReturnType<typeof getEvalSummary>> | undefined;
   let latency: Awaited<ReturnType<typeof getLatencySummary>> | undefined;
+  let benchmarkRuns: Awaited<ReturnType<typeof getOfflineEvalRuns>> = null;
   let loadError: string | null = null;
 
   try {
-    [history, stats, cost, evalSummary, latency] = await Promise.all([
+    [history, stats, cost, evalSummary, latency, benchmarkRuns] = await Promise.all([
       getReviewHistory(repo),
       getReviewStats(repo),
       getCostSummary(repo),
       getEvalSummary(repo),
       getLatencySummary(repo),
+      getOfflineEvalRuns(10),
     ]);
   } catch (err) {
     loadError = err instanceof Error ? err.message : "Failed to load dashboard data.";
@@ -137,7 +141,7 @@ export default async function DashboardPage({
 
           <section className="mt-8">
             <SectionLabel>Quality</SectionLabel>
-            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-3">
               <StatTile
                 label="False positive rate"
                 value={formatPercent(stats.false_positive_rate)}
@@ -146,16 +150,38 @@ export default async function DashboardPage({
                 hint={`${stats.dismissed} of ${stats.total} findings dismissed`}
               />
               <StatTile
-                label="Eval quality"
+                label="Live accuracy"
                 value={formatEvalQuality(evalSummary)}
                 icon={<EvalQualityIcon />}
                 tone={evalQualityTone(evalSummary.sample_count, evalSummary.valid_rate)}
                 hint={
                   evalSummary.sample_count > 0
-                    ? `LLM-judged, ${evalSummary.sample_count} sample(s)`
-                    : "No samples judged yet"
+                    ? `${evalSummary.total_judged} findings LLM-judged across ${evalSummary.sample_count} review(s)`
+                    : "No review judged yet"
                 }
               />
+              <Link href="/benchmark" className="block rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-series-1">
+                <StatTile
+                  label="Benchmark recall →"
+                  value={benchmarkRuns && benchmarkRuns.length > 0 ? formatPercent(benchmarkRuns[0].recall) : "—"}
+                  icon={<ReviewsIcon />}
+                  tone={
+                    benchmarkRuns && benchmarkRuns.length > 0
+                      ? benchmarkRuns[0].recall >= 0.85
+                        ? "good"
+                        : benchmarkRuns[0].recall >= 0.7
+                          ? "warning"
+                          : "critical"
+                      : "neutral"
+                  }
+                  hint={
+                    benchmarkRuns && benchmarkRuns.length > 0
+                      ? `${benchmarkRuns[0].caught_total}/${benchmarkRuns[0].expected_total} planted bugs caught`
+                      : "See the golden-dataset benchmark"
+                  }
+                  sparklineValues={benchmarkRuns?.map((r) => r.recall).reverse()}
+                />
+              </Link>
             </div>
           </section>
 

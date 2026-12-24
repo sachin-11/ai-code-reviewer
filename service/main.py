@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from agent.logging_config import configure_logging
 from service.db import init_schema
+from service.eval_router import router as eval_router
 from service.reviews_router import router as reviews_router
 from service.webhooks.router import router as webhook_router
 
@@ -34,6 +35,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="AI Code Reviewer Webhook Service", lifespan=lifespan)
 app.include_router(webhook_router)
 app.include_router(reviews_router)
+app.include_router(eval_router)
 
 
 @app.get("/health")

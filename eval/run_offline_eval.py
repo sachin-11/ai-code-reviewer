@@ -35,6 +35,10 @@ def _make_synthetic_diff(file: str, content: str) -> str:
     return "\n".join(diff_lines)
 
 
+def _norm(title: str) -> str:
+    return " ".join((title or "").lower().split())
+
+
 def run_case(case: dict) -> dict:
     # Tools that touch GitHub (search_similar_bugs) read routing from the
     # process env, not from AgentState -- set it so they behave like a real
@@ -74,8 +78,27 @@ def run_case(case: dict) -> dict:
     expected_results = verdict.get("expected_results", [])
     actual_results = verdict.get("actual_results", [])
 
+    # The judge lists only the reported issues that matched no expected one;
+    # every other reported issue is a hit on an expected issue.
+    extra_status = {_norm(r.get("title", "")): r.get("status") for r in actual_results}
+    reported = [
+        {
+            "title": issue.title,
+            "severity": issue.severity.value,
+            "category": issue.category.value,
+            "line_start": issue.line_start,
+            "status": extra_status.get(_norm(issue.title), "matches_expected"),
+        }
+        for issue in result_state.issues
+    ]
+
     return {
         "name": case["name"],
+        "file": case["file"],
+        "expected": [
+            {"description": r.get("description", ""), "status": r.get("status")} for r in expected_results
+        ],
+        "reported": reported,
         "issues_found": len(result_state.issues),
         "cost_usd": result_state.cost_usd,
         "caught": sum(1 for r in expected_results if r.get("status") == "caught"),
@@ -90,7 +113,36 @@ def run_case(case: dict) -> dict:
     }
 
 
-def main() -> int:
+def _save(results: list[dict], recall: float, fp_rate: float, passed: bool) -> None:
+    """Store the run for the dashboard's Benchmark page (needs DATABASE_URL)."""
+    if not os.environ.get("DATABASE_URL"):
+        print("--save: DATABASE_URL is not set, run not saved")
+        return
+
+    from agent.nodes.agentic_analyze import MODEL
+    from service import reviews_repo
+    from service.db import init_schema
+
+    init_schema()
+    run_id = reviews_repo.record_offline_eval_run(
+        {
+            "model": MODEL,
+            "recall": recall,
+            "false_positive_rate": fp_rate,
+            "expected_total": sum(r["caught"] + r["missed"] for r in results),
+            "caught_total": sum(r["caught"] for r in results),
+            "reported_total": sum(r["issues_found"] for r in results),
+            "false_positive_total": sum(r["false_positives"] for r in results),
+            "cost_usd": sum(r["cost_usd"] for r in results),
+            "passed": passed,
+            "cases": results,
+        }
+    )
+    print(f"Saved as eval run #{run_id}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    save = "--save" in (sys.argv[1:] if argv is None else argv)
     results = [run_case(case) for case in GOLDEN_CASES]
 
     total_expected = sum(r["caught"] + r["missed"] for r in results)
@@ -125,7 +177,11 @@ def main() -> int:
     print(f"Trajectory checks passed: {trajectory_pass}/{len(results)} case(s)")
     print(f"Total eval cost: ${total_cost:.4f}")
 
-    if recall < PASS_THRESHOLD:
+    passed = recall >= PASS_THRESHOLD
+    if save:
+        _save(results, recall, fp_rate, passed)
+
+    if not passed:
         print(f"FAILED: recall {recall:.1%} is below threshold {PASS_THRESHOLD:.0%}")
         return 1
 
